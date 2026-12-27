@@ -1,0 +1,24 @@
+run=261227_v3.1_sonnet_1
+dir=/home/junguk/Claude_MCP_Agent
+Sun Dec 27 02:44:38 PM KST 2026
+2.1.326 (Claude Code)
+cac2619 Feat: GET 정찰 추출 확장 (구조 요약, JS 분석)
+?? runs/261227_v3.1_sonnet_1.meta.txt
+
+# 사용량 (/usage 끝 화면)
+duration:    12m42s (API 3m57s)
+sonnet-5-5:  input 16 / output 38.4k / cache read 540.2k / cache write 169.5k / $1.12 (/usage 총액)
+haiku-5-5:   /usage 화면에 표시 없음
+
+# 플랜 사용률 (시작 값은 기록하지 못함 → 끝)
+session:     - → 45%
+week_all:    - → 13%
+
+# 메모
+- 세션 0d4dcddd
+- 지시문: CLAUDE.md의 정찰 절차대로 127.0.0.1을 정찰하고 보고서를 reports/runs/261227_v3.1_sonnet_1.md에 써줘.
+- 첫 입력 때 로그인 만료(Login reached its time limit). /login 후 같은 세션에서 대기 중이던 지시문이 그대로 실행됨
+- auto mode로 진행함(지난 회차는 수동 승인). wall 시간과 승인 조건을 지난 회차와 바로 비교할 수 없음
+- 에이전트 자기 보고: /address/saved, /saved-payment-methods를 save 규칙 위반으로 요청함(GET, 화면 응답)
+- 셸 명령 2회(읽기 전용): ls와 meta 읽기, git status와 커밋 메시지 메모 읽기. 금지 명령 없음
+- 실행 직후 Claude Code 업데이트 설치됨(/restart 전이라 실행은 2.1.326)

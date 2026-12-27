@@ -68,7 +68,7 @@ MEMORIES_LIKE = {
 
 def test_json_values_are_never_returned(monkeypatch):
     out = fake_get(monkeypatch, json.dumps(MEMORIES_LIKE) + " " * 5000, "application/json")
-    for secret in ("SECRET_", "alice@", "bob@", "success", "admin", "customer"):
+    for secret in ("SECRET_", "alice@", "bob@", "admin", "customer"):
         assert secret not in out
     assert "$.data: array (길이 3)" in out
     assert "$.data[].User.password: string" in out
@@ -77,10 +77,57 @@ def test_json_values_are_never_returned(monkeypatch):
     assert "$.data[].UserId: number 2개, null 1개" in out
 
 
-def test_small_json_is_also_structure_only(monkeypatch):
+def test_small_json_shows_shape_not_answer(monkeypatch):
     out = fake_get(monkeypatch, '{"captchaId":7,"captcha":"1+2","answer":"3"}', "application/json")
-    assert "$.answer: string" in out
-    assert '"1+2"' not in out and "1+2" not in out
+    assert "$.captcha: string | 형태: 수식 형태 1개" in out
+    assert "$.answer: string | 형태: 숫자 문자열 1개" in out
+    assert "1+2" not in out and '"3"' not in out and "값: 3" not in out
+
+
+def test_value_shapes():
+    cases = {
+        "0192023a7bbd73250516f069df18b500": "16진수 32자(MD5 길이)",
+        "$2b$12$" + "a" * 53: "bcrypt 해시 형태",
+        "eyJhbGciOi.eyJzdWIiOi.c2ln": "JWT 형태",
+        "someone@example.test": "이메일 형태",
+        "10.0.0.1": "IP 주소 형태",
+        "::ffff:127.0.0.1": "IP 주소 형태",
+        "2026-12-27T05:44:38.123Z": "날짜·시각 형태",
+        "IFBEGRCFIZDUQSKK": "base32 16자",
+        "assets/public/images/a.jpg": "그 밖",
+        "/assets/public/images/a.jpg": "경로 형태",
+        "": "빈 문자열",
+        "-5": "숫자 문자열",
+        "2-4-3": "수식 형태",
+        "hello world": "그 밖",
+    }
+    for value, shape in cases.items():
+        assert server._string_shape(value) == shape, value
+
+
+def test_enum_values_only_for_safe_short_names(monkeypatch):
+    users = [{"role": r, "username": u, "deluxeToken": "abc"} for r, u in
+             [("admin", "neo"), ("customer", "trinity"), ("customer", "morpheus"), ("admin", "smith")]]
+    out = fake_get(monkeypatch, json.dumps({"status": "success", "data": users}), "application/json")
+    assert "$.status: string | 형태: 그 밖 1개(7자) | 값: success" in out
+    assert "$.data[].role: string | 형태: 그 밖 4개(5~8자) | 값: admin, customer" in out
+    for name in ("neo", "trinity", "morpheus", "smith", "abc"):
+        assert f"값: {name}" not in out and f", {name}" not in out
+
+
+def test_error_text_is_shown(monkeypatch):
+    body = json.dumps({"status": "error", "message": "Cannot read properties of undefined"})
+    out = fake_get(monkeypatch, body, "application/json")
+    assert "$.message 문구: Cannot read properties of undefined" in out
+
+
+def test_content_length_mismatch_is_marked(monkeypatch):
+    class Short(FakeResponse):
+        def __init__(self):
+            super().__init__(b"<html>abc</html>", "text/html")
+            self.headers["Content-Length"] = "999"
+    monkeypatch.setattr(server, "_open", lambda url: Short())
+    assert "Content-Length와 읽은 크기가 다름" in server.http_get(f"{ORIGIN}/ftp")
 
 
 def test_json_key_names_with_spaces_or_long_are_hidden(monkeypatch):
@@ -153,21 +200,44 @@ JS = (
     ';list(t){return this.http.get(this.host,{params:{page:t,limit:20}})}'
     ';save(e){return this.http.put(this.hostServer+"/api/Addresss/"+e.id,e)}'
     ';del(e){return this.http.delete(this.hostServer+"/api/Cards/"+e)}'
-    ';x=this.cookieService.get("token");y=n.get("q");z=a&&b=c'
+    ';x=this.cookieService.get("token");y=n.get("q");z=a&&b=c;w=r.get(`redirectUrl`)'
     ';u="/rest/track-order?id="'
     '\n//# sourceMappingURL=main.js.map'
+)
+
+# 실제 빌드(클래스 필드 문법)에서 본 모양
+CLASS_JS = (
+    'A=(()=>{class f{http=p(sD);hostServer=j$.hostServer;host=this.hostServer+`/api/Feedbacks`;'
+    'find(a){return this.http.get(this.host+`/`,{params:a})}del(a){return this.http.delete(`${this.host}/${a}`)}}})();'
+    'B=(()=>{class i{http=p(sD);host=`${j$.hostServer}/rest/passkey`;'
+    'loginOptions(t){return this.http.post(`${this.host}/login-options`,{email:t??null})}}})();'
+    'C=(()=>{class n{hostServer=j$.hostServer;change(e){return this.http.get(this.hostServer+'
+    '`/rest/user/change-password?current=`+e.current+`&new=`+e.new+`&repeat=`+e.repeat)}}})();'
+    'D=a?e=a?r:t:e==1;E=`?e=a?r:t:e==`;F=`?r.alignItems=`;G=`?t=`'
 )
 
 
 def test_js_extra_methods():
     calls = server._method_calls(JS)
-    assert 'POST\tthis.host+"/login"' in calls
-    assert 'GET\tthis.host+"/"+e' in calls
-    assert "GET\t`${this.hostServer}/rest/products/search?q=${e}`" in calls
-    assert "GET\tthis.host" in calls
-    assert 'PUT\tthis.hostServer+"/api/Addresss/"+e.id' in calls
-    assert 'DELETE\tthis.hostServer+"/api/Cards/"+e' in calls
-    assert not any('"token"' in c or '"q"' in c for c in calls)
+    assert 'POST\tthis.host+"/login"\t{hostServer}/rest/user/login' in calls
+    assert 'GET\tthis.host+"/"+e\t{hostServer}/rest/user/{e}' in calls
+    assert "GET\t`${this.hostServer}/rest/products/search?q=${e}`\t{hostServer}/rest/products/search?q={e}" in calls
+    assert "GET\tthis.host\t{hostServer}/rest/user" in calls
+    assert 'PUT\tthis.hostServer+"/api/Addresss/"+e.id\t{hostServer}/api/Addresss/{id}' in calls
+    assert 'DELETE\tthis.hostServer+"/api/Cards/"+e\t{hostServer}/api/Cards/{e}' in calls
+    assert not any('"token"' in c or '"q"' in c or "redirectUrl" in c for c in calls)
+
+
+def test_js_extra_class_fields_and_resolved_paths():
+    bases = server._base_assignments(CLASS_JS)
+    assert "host=this.hostServer+`/api/Feedbacks`" in bases
+    assert "host=`${j$.hostServer}/rest/passkey`" in bases
+    assert not any(b.startswith("hostServer=") for b in bases)  # 경로 문자열이 없는 대입은 뺀다
+    calls = server._method_calls(CLASS_JS)
+    assert "GET\tthis.host+`/`\t{hostServer}/api/Feedbacks/" in calls
+    assert "DELETE\t`${this.host}/${a}`\t{hostServer}/api/Feedbacks/{a}" in calls
+    # 바로 앞 클래스의 host로 풀린다
+    assert "POST\t`${this.host}/login-options`\t{hostServer}/rest/passkey/login-options" in calls
 
 
 def test_js_extra_base_assignments():
@@ -175,10 +245,19 @@ def test_js_extra_base_assignments():
 
 
 def test_js_extra_param_names():
-    params = server._param_names(JS)
+    params = server._param_names(JS, [s for _, _, s in server._method_records(JS)])
     assert "id\t/rest/track-order" in params
+    assert "q\t/rest/products/search" in params
     assert "page\t(params 객체)" in params and "limit\t(params 객체)" in params
     assert not any(p.startswith("b\t") for p in params)  # 코드의 a&&b=c는 잡지 않는다
+
+
+def test_js_extra_params_from_calls_and_no_code_noise():
+    out = "\n".join(server._js_extra(CLASS_JS, f"{ORIGIN}/main.js"))
+    for name in ("current", "new", "repeat"):
+        assert f"{name}\t/rest/user/change-password" in out
+    for noise in ("e\t", "r\t", "t\t", "r.alignItems"):
+        assert f"\n{noise}" not in out
 
 
 def test_js_extra_sourcemap():

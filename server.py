@@ -46,8 +46,6 @@ JSON_MAX_DEPTH = 6  # JSON 구조 요약에서 들어가는 깊이 상한
 JSON_MAX_LINES = 1000  # JSON 구조 요약에서 만드는 줄 수 상한(작업량 제한. 표시는 MAX_RESULTS까지)
 HTTP_METHODS = ("get", "post", "put", "patch", "delete")
 JS_MAX_CANDIDATES = 5000  # js_extra에서 패턴 하나당 살펴보는 후보 수 상한(작업량 제한)
-# js_extra 쿼리 파라미터 이름: 주소처럼 생긴 문자열(괄호, 쉼표, +, 공백 없음)에서만 찾는다
-_QUERYISH_RE = re.compile(r"[A-Za-z0-9_\-./:?=&%~\[\]]+")
 _PARAM_NAME_RE = re.compile(r"[?&]([A-Za-z0-9_\-\[\]]{1,60})=")
 _OBJ_KEY_RE = re.compile(r"(?:^|[{,])\s*(?:\"([A-Za-z0-9_\-]{1,60})\"|'([A-Za-z0-9_\-]{1,60})'|([A-Za-z_$][A-Za-z0-9_$]{0,59}))\s*:")
 # 중첩 반복이 없는 문자 집합 하나짜리 패턴이고, MAX_ITEM_LEN 이하 토큰에만 fullmatch로 쓴다
@@ -160,6 +158,8 @@ def _fetch_text(url: str) -> tuple[str, str | None, str, str]:
     raw = b"".join(chunks)
     digest = hashlib.sha256(raw).hexdigest()[:16]
     text = raw.decode("utf-8", errors="replace")
+    if clen.isdigit() and int(clen) != size and cut == "아니오":
+        cut += " (Content-Length와 읽은 크기가 다름. 서버가 보낸 만큼은 다 읽음)"
     return (f"{head} | 읽은 크기: {size}바이트 | 본문 잘림: {cut} | 본문 해시(sha256 앞 16자): {digest}",
             text, status, ctype)
 
@@ -295,8 +295,95 @@ def _json_type(value) -> str:
     return "object"
 
 
+_HASH_NAMES = {32: "MD5", 40: "SHA-1", 64: "SHA-256", 128: "SHA-512"}
+_SHAPE_RULES = (  # (형태 이름, 패턴). 위에서부터 처음 맞는 것 하나로 본다
+    ("bcrypt 해시 형태", re.compile(r"\$2[aby]?\$\d\d\$[./A-Za-z0-9]{53}")),
+    ("JWT 형태", re.compile(r"eyJ[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]*")),
+    ("UUID 형태", re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")),
+    ("이메일 형태", re.compile(r"[^@\s]+@[^@\s]+\.[^@\s]+")),
+    ("날짜·시각 형태", re.compile(r"\d{4}-\d{2}-\d{2}([T ][\d:.]+(Z|[+-]\d{2}:?\d{2})?)?")),
+    ("URL 형태", re.compile(r"https?://\S+")),
+    ("경로 형태", re.compile(r"/\S*")),
+    ("숫자 문자열", re.compile(r"-?\d+(\.\d+)?")),
+    ("수식 형태", re.compile(r"[\d\s().]*\d[\d\s().]*([+\-*/][\d\s().]*\d[\d\s().]*)+")),
+)
+_PLAIN_WORD_RE = re.compile(r"[A-Za-z0-9_\-]{1,20}")
+# 이 글자가 이름에 들어간 필드는 짧은 값이라도 값 목록을 보여주지 않는다(형태만)
+SENSITIVE_NAME_PARTS = ("pass", "secret", "token", "key", "hash", "salt", "mail", "answer", "totp",
+                        "otp", "code", "auth", "session", "cookie", "credential", "user", "name",
+                        "phone", "address", "card", "ip")
+ERROR_FIELDS = {"message", "error", "err", "msg"}  # 문구를 그대로 보여주는 오류 필드 이름
+ENUM_MAX = 5  # 값 목록을 보여주는 서로 다른 값 수 상한
+ERROR_TEXT_LEN = 200  # 오류 문구 한 개의 최대 길이
+
+
+def _string_shape(value: str) -> str:
+    """문자열 값을 보고 형태 이름만 돌려준다. 값 자체는 돌려주지 않는다."""
+    if value == "":
+        return "빈 문자열"
+    if re.fullmatch(r"[0-9a-fA-F]{8,}", value) and not value.isdigit():
+        known = _HASH_NAMES.get(len(value))
+        return f"16진수 {len(value)}자" + (f"({known} 길이)" if known else "")
+    if re.fullmatch(r"[A-Z2-7]{16,}=*", value) and not value.isdigit():
+        return f"base32 {len(value)}자"
+    try:
+        ipaddress.ip_address(value)
+        return "IP 주소 형태"
+    except ValueError:
+        pass
+    for name, pattern in _SHAPE_RULES:
+        if pattern.fullmatch(value):
+            return name
+    return "그 밖"
+
+
+def _field_name(path: str) -> str:
+    return path.rsplit(".", 1)[-1].replace("[]", "")
+
+
+def _string_note(path: str, strings: list[str]) -> str:
+    """문자열 값들의 형태별 개수. 짧은 분류 값(민감하지 않은 이름)은 값 목록도 붙인다."""
+    if not strings:
+        return ""
+    shapes = Counter(_string_shape(s) for s in strings)
+    others = [s for s in strings if _string_shape(s) == "그 밖"]
+    parts = []
+    for shape, n in shapes.most_common(5):
+        if shape == "그 밖":
+            lengths = [len(s) for s in others]
+            span = f"{min(lengths)}자" if min(lengths) == max(lengths) else f"{min(lengths)}~{max(lengths)}자"
+            parts.append(f"그 밖 {n}개({span})")
+        else:
+            parts.append(f"{shape} {n}개")
+    if len(shapes) > 5:
+        parts.append(f"형태 {len(shapes) - 5}가지 더")
+    note = f" | 형태: {', '.join(parts)}"
+    distinct = sorted(set(others))
+    name = _field_name(path).lower()
+    if (others and len(others) == len(strings) and len(distinct) <= ENUM_MAX
+            and (len(strings) == 1 or len(strings) >= 2 * len(distinct))
+            and all(_PLAIN_WORD_RE.fullmatch(s) for s in distinct)
+            and not any(part in name for part in SENSITIVE_NAME_PARTS)):
+        note += f" | 값: {', '.join(distinct)}"
+    return note
+
+
+def _error_texts(path: str, strings: list[str]) -> list[str]:
+    """message, error 같은 오류 필드는 문구를 그대로 보여준다(서로 다른 문구 3개까지)."""
+    if _field_name(path).lower() not in ERROR_FIELDS:
+        return []
+    texts = []
+    for s in dict.fromkeys(strings):
+        clean = "".join(c if c.isprintable() else " " for c in s)
+        texts.append(f"{path} 문구: {clean[:ERROR_TEXT_LEN]}" + (" [잘림]" if len(clean) > ERROR_TEXT_LEN else ""))
+        if len(texts) == 3:
+            break
+    return texts
+
+
 def _json_shape(data) -> list[str]:
-    """JSON의 구조만 줄 단위로 만든다. 값은 하나도 넣지 않는다.
+    """JSON의 구조를 줄 단위로 만든다. 값 대신 형태를 적는다.
+    예외: 민감하지 않은 이름의 짧은 분류 값, message·error 같은 오류 문구.
     배열은 요소를 합쳐 한 번만 보여주고, 객체 필드는 몇 개 요소에 있는지 센다."""
     lines = []
     queue = [("$", [data], "", 0)]  # (경로, 그 경로에 있는 값들, 필드가 있는 비율 표시, 깊이)
@@ -315,7 +402,9 @@ def _json_shape(data) -> list[str]:
         if objects:
             detail.append(f"필드 {len({k for o in objects for k in o})}개")
         extra = f" ({', '.join(detail)})" if detail else ""
-        lines.append(f"{path}: {kinds}{extra}{presence}")
+        strings = [v for v in values if isinstance(v, str)]
+        lines.append(f"{path}: {kinds}{extra}{presence}{_string_note(path, strings)}")
+        lines += _error_texts(path, strings)
         if depth >= JSON_MAX_DEPTH:
             continue
         if objects:
@@ -359,7 +448,7 @@ def _body_summary(text: str, ctype: str, base_url: str) -> list[str]:
         except (ValueError, RecursionError):  # JSON이 아니거나 깨졌으면 아래 텍스트 처리로 간다
             pass
         else:
-            return [_listing("JSON 구조(값은 돌려주지 않음)", _json_shape(data))]
+            return [_listing("JSON 구조(값 대신 형태. 짧은 분류 값과 오류 문구만 그대로)", _json_shape(data))]
     if "html" in lowered:
         lines = _html_summary(text, base_url)
         if len(raw) <= MAX_BODY:
@@ -420,14 +509,155 @@ def _has_path_literal(expr: str) -> bool:
     return any("/" in lit for lit in _literals(expr))
 
 
-def _looks_like_path(expr: str) -> bool:
-    """경로 문자열이 있거나, host·url 같은 기준 주소 변수를 쓰는 식인가."""
-    return _has_path_literal(expr) or any(
-        _BASE_NAME_FULL_RE.fullmatch(name) for name in re.findall(r"[A-Za-z_$][A-Za-z0-9_$]*", expr))
+def _skip_quote(expr: str, i: int) -> int:
+    """expr[i]의 따옴표로 시작한 문자열이 끝난 바로 뒤 위치. 템플릿의 ${...}는 짝을 맞춰 건너뛴다."""
+    quote, j = expr[i], i + 1
+    while j < len(expr):
+        c = expr[j]
+        if c == "\\":
+            j += 2
+            continue
+        if quote == "`" and expr.startswith("${", j):
+            j = _match_brace(expr, j + 1) + 1
+            continue
+        if c == quote:
+            return j + 1
+        j += 1
+    return len(expr)
 
 
-def _method_calls(text: str) -> list[str]:
-    """.get( .post( .put( .patch( .delete( 의 첫 인자 식 중 경로로 보이는 것."""
+def _match_brace(expr: str, j: int) -> int:
+    """expr[j]의 '{'와 짝이 맞는 '}'의 위치. 없으면 마지막 위치."""
+    depth = 0
+    while j < len(expr):
+        c = expr[j]
+        if c in "\"'`":
+            j = _skip_quote(expr, j)
+            continue
+        if c == "{":
+            depth += 1
+        elif c == "}":
+            depth -= 1
+            if depth == 0:
+                return j
+        j += 1
+    return len(expr) - 1
+
+
+def _top_parts(expr: str) -> list[str]:
+    """식을 깊이 0의 '+'로 나눈다. 따옴표와 괄호 안의 '+'는 나누지 않는다."""
+    parts, start, depth, i = [], 0, 0, 0
+    while i < len(expr):
+        c = expr[i]
+        if c in "\"'`":
+            i = _skip_quote(expr, i)
+            continue
+        if c in "([{":
+            depth += 1
+        elif c in ")]}":
+            depth -= 1
+        elif c == "+" and depth == 0:
+            parts.append(expr[start:i])
+            start = i + 1
+        i += 1
+    parts.append(expr[start:])
+    return [p.strip() for p in parts if p.strip()]
+
+
+def _template_pieces(lit: str) -> list[tuple[str, str]]:
+    """`...` 템플릿을 ("text", 글자) 와 ("code", ${} 안의 식) 조각으로 나눈다."""
+    pieces, buf, j, body = [], [], 0, lit[1:-1]
+    while j < len(body):
+        if body.startswith("${", j):
+            end = _match_brace(body, j + 1)
+            if buf:
+                pieces.append(("text", "".join(buf)))
+                buf = []
+            pieces.append(("code", body[j + 2:end]))
+            j = end + 1
+            continue
+        buf.append(body[j])
+        j += 1
+    if buf:
+        pieces.append(("text", "".join(buf)))
+    return pieces
+
+
+_MEMBER_RE = re.compile(r"[A-Za-z_$][A-Za-z0-9_$]*(?:\.[A-Za-z_$][A-Za-z0-9_$]*)*")
+
+
+def _sketch(expr: str, resolve, depth: int = 0) -> tuple[str, set[str], bool]:
+    """경로를 만드는 식을 읽기 쉬운 경로 모양으로 바꾼다.
+    문자열은 그대로, 변수는 {이름}, 그 밖의 식은 {…}. this.이름은 resolve로 대입식을 찾아 풀어 본다.
+    (경로 모양, 쓰인 변수 이름들, '/'가 든 문자열이 있었는가)를 돌려준다."""
+    out, names, slash = [], set(), False
+    for part in _top_parts(expr):
+        if part[0] in "\"'" and len(part) >= 2 and part[-1] == part[0]:
+            out.append(part[1:-1])
+            slash = slash or "/" in part
+        elif part[0] == "`" and len(part) >= 2 and part[-1] == "`":
+            for kind, value in _template_pieces(part):
+                if kind == "text":
+                    out.append(value)
+                    slash = slash or "/" in value
+                else:
+                    sub, sub_names, sub_slash = _sketch(value, resolve, depth)
+                    out.append(sub)
+                    names |= sub_names
+                    slash = slash or sub_slash
+        elif _MEMBER_RE.fullmatch(part):
+            segments = part.split(".")
+            names.add(segments[-1])
+            target = (resolve(segments[1]) if segments[0] == "this" and len(segments) == 2
+                      and depth < 3 else None)
+            if target is not None:
+                out.append(_sketch(target, resolve, depth + 1)[0])
+            else:
+                out.append("{" + segments[-1] + "}")
+        else:
+            out.append("{…}")
+    return "".join(out), names, slash
+
+
+# 기준 주소 대입: this.host=... 와 클래스 필드 ;host=... {host=... ,host=... 를 모두 본다
+_ASSIGN_RE = re.compile(r"(?<=[.;{,])([A-Za-z_$][A-Za-z0-9_$]{0,40})=(?![=>])")
+_BASE_NAME_FULL_RE = re.compile(r"[A-Za-z0-9_$]*(?:host|url|api|base|endpoint)[A-Za-z0-9_$]*",
+                                re.IGNORECASE)
+
+
+def _base_assignment_list(text: str) -> list[tuple[int, str, str]]:
+    """(위치, 이름, 식). 이름이 host·url 같고 식에 '/'가 든 문자열이 있는 대입만."""
+    found, tried = [], 0
+    for match in _ASSIGN_RE.finditer(text):
+        name = match.group(1)
+        if not _BASE_NAME_FULL_RE.fullmatch(name):
+            continue
+        tried += 1
+        if tried > JS_MAX_CANDIDATES:
+            break
+        expr = _expression(text, match.end(), ",;")
+        if expr is None or not _has_path_literal(expr):
+            continue
+        found.append((match.start(), name, expr))
+    return found
+
+
+def _base_assignments(text: str) -> list[str]:
+    """this.host = this.hostServer + "/api/Products" 처럼 경로 앞부분을 담는 대입."""
+    found = {}
+    for _, name, expr in _base_assignment_list(text):
+        item = f"{name}={''.join(expr.split())}"
+        if _clean_item(item):
+            found.setdefault(item)
+    return list(found)
+
+
+def _method_records(text: str) -> list[tuple[str, str, str]]:
+    """(메서드, 첫 인자 식, 추정 경로). .get( .post( .put( .patch( .delete( 의 첫 인자 중 경로로 보이는 것.
+    추정 경로의 this.host 같은 이름은 호출 위치 바로 앞의 같은 이름 대입으로 푼다(같은 클래스라고 가정)."""
+    assigns = {}
+    for pos, name, expr in _base_assignment_list(text):
+        assigns.setdefault(name, []).append((pos, expr))
     found = []
     for method in HTTP_METHODS:
         needle, pos, tried = f".{method}(", 0, 0
@@ -435,46 +665,56 @@ def _method_calls(text: str) -> list[str]:
             pos += len(needle)
             tried += 1
             expr = _expression(text, pos, ",")
-            if expr is None or not _looks_like_path(expr):
+            if not expr or not expr.strip():
                 continue
-            item = f"{method.upper()}\t{''.join(expr.split())}"
-            if _clean_item(item.replace("\t", "")):
-                found.append((pos, item))
+
+            def resolve(name, at=pos):
+                before = [e for p, e in assigns.get(name, []) if p < at]
+                return before[-1] if before else None
+
+            sketch, names, slash = _sketch(expr, resolve)
+            if not (slash or any(_BASE_NAME_FULL_RE.fullmatch(n) for n in names)):
+                continue
+            compact = "".join(expr.split())
+            if not _clean_item(compact):
+                continue
+            found.append((pos, method.upper(), compact, sketch if _clean_item(sketch) else "(추정 불가)"))
     found.sort()
-    return list(dict.fromkeys(item for _, item in found))
+    return list(dict.fromkeys((m, e, s) for _, m, e, s in found))
 
 
-_ASSIGN_RE = re.compile(r"\.([A-Za-z_$][A-Za-z0-9_$]{0,40})=(?!=)")
-_BASE_NAME_FULL_RE = re.compile(r"[A-Za-z0-9_$]*(?:host|url|api|base|endpoint)[A-Za-z0-9_$]*",
-                                re.IGNORECASE)
+def _method_calls(text: str) -> list[str]:
+    return [f"{m}\t{e}\t{s}" for m, e, s in _method_records(text)]
 
 
-def _base_assignments(text: str) -> list[str]:
-    """this.host = this.hostServer + "/api/Products" 처럼 경로 앞부분을 담는 대입."""
-    found = {}
-    for match in _ASSIGN_RE.finditer(text):
-        name = match.group(1)
-        if not _BASE_NAME_FULL_RE.fullmatch(name):
+# 문자열 하나가 통째로 쿼리 조각처럼 생겼을 때만 파라미터로 본다(삼항 연산자 같은 코드 조각은 버린다)
+_QUERY_TOKEN_RE = re.compile(
+    r"(?:(?:https?://[A-Za-z0-9.\-:]+)?/[A-Za-z0-9_\-./~%]*)?[?&][A-Za-z0-9_\-\[\]]{1,60}=[A-Za-z0-9_\-.%~]*"
+    r"(?:&[A-Za-z0-9_\-\[\]]{1,60}=[A-Za-z0-9_\-.%~]*)*")
+_LEADING_VARS_RE = re.compile(r"^(?:\{[^}/]*\})+")
+
+
+def _param_names(text: str, sketches: list[str] | None = None) -> list[str]:
+    """쿼리 파라미터 이름과 나온 경로.
+    1) 메서드 호출의 추정 경로에서 ?이름= &이름=  2) 따옴표 문자열 안의 쿼리 조각  3) params:{이름:...} 객체의 키."""
+    found, with_path = {}, set()
+    for sketch in sketches or []:
+        path, mark, query = sketch.partition("?")
+        if not mark:
             continue
-        expr = _expression(text, match.end(), ",;")
-        if expr is None or not _has_path_literal(expr):
-            continue
-        item = f"{name}={''.join(expr.split())}"
-        if _clean_item(item):
-            found.setdefault(item)
-    return list(found)
-
-
-def _param_names(text: str) -> list[str]:
-    """쿼리 파라미터 이름. 따옴표 문자열 안의 ?이름= &이름= 과 params:{이름:...} 객체의 키."""
-    found = {}
+        path = _LEADING_VARS_RE.sub("", path) or "(경로 없음)"
+        for match in _PARAM_NAME_RE.finditer("?" + query):
+            found.setdefault(f"{match.group(1)}\t{path if _clean_item(path) else '(경로 생략)'}")
+            with_path.add(match.group(1))
     for token in text.replace('"', "\n").replace("'", "\n").replace("`", "\n").split("\n"):
-        if (len(token) > MAX_ITEM_LEN or "=" not in token
-                or not token.startswith(("/", "?", "&", "http")) or not _QUERYISH_RE.fullmatch(token)):
+        if len(token) > MAX_ITEM_LEN or "=" not in token or not _QUERY_TOKEN_RE.fullmatch(token):
             continue
-        where = token.partition("?")[0] if token.startswith("/") else "(경로 없음)"
+        where = token.partition("?")[0] if not token.startswith(("?", "&")) else ""
         for match in _PARAM_NAME_RE.finditer(token):
-            found.setdefault(f"{match.group(1)}\t{where if _clean_item(where) else '(경로 생략)'}")
+            name = match.group(1)
+            if not where and (name in with_path or len(name) == 1):
+                continue  # 경로 없는 한 글자 이름은 코드 변수일 가능성이 커서 뺀다
+            found.setdefault(f"{name}\t{where if where and _clean_item(where) else '(경로 없음)'}")
     pos, tried = 0, 0
     while tried < JS_MAX_CANDIDATES and (pos := text.find("params:{", pos)) >= 0:
         pos += len("params:")
@@ -514,10 +754,13 @@ def _sourcemap_urls(text: str, base_url: str) -> list[str]:
 
 
 def _js_extra(text: str, base_url: str) -> list[str]:
+    records = _method_records(text)
+    calls = [f"{m}\t{e}\t{s}" for m, e, s in records]
     return [
-        _listing("메서드 호출(메서드, 첫 인자 식). 요청은 보내지 않았다", _method_calls(text)),
+        _listing("메서드 호출(메서드, 첫 인자 식, 추정 경로). 요청은 보내지 않았다. "
+                 "추정 경로의 this.이름은 바로 앞의 같은 이름 대입으로 풀었다(같은 클래스라고 가정)", calls),
         _listing("기준 주소 대입(이름=식)", _base_assignments(text)),
-        _listing("쿼리 파라미터 이름(이름, 나온 곳)", _param_names(text)),
+        _listing("쿼리 파라미터 이름(이름, 나온 곳)", _param_names(text, [s for _, _, s in records])),
         _listing("소스맵 주소", _sourcemap_urls(text, base_url)),
     ]
 
@@ -629,7 +872,8 @@ def port_scan(target: str, ports: str = "1-10000") -> str:
 def http_get(url: str) -> str:
     """localhost 웹 서비스에 GET 요청을 한 번 보내고 상태 코드, 응답 헤더, 본문 요약을 돌려준다.
     본문은 서버가 끝까지(최대 5MB) 읽고 본문 해시를 붙인다.
-    JSON은 값 없이 구조(항목 수, 필드 이름, 타입)만 돌려준다.
+    JSON은 값 대신 구조(항목 수, 필드 이름, 타입)와 값 형태(16진수 32자, 이메일 형태 등)를 돌려준다.
+    민감하지 않은 이름의 짧은 분류 값(예: role)과 message·error 같은 오류 문구만 그대로 보여준다.
     HTML은 제목과 a·form 링크 목록(디렉터리 목록의 파일 이름 포함), 4000바이트 이하면 원문도 돌려준다.
     그 밖의 텍스트는 4000바이트 이하면 원문, 넘으면 앞 4000바이트.
     리다이렉트는 따라가지 않고 Location 헤더로만 보여준다."""

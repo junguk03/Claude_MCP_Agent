@@ -1,5 +1,6 @@
 """lab-tools: 로컬 실습 대상(127.0.0.1) 전용 정찰 도구 MCP 서버"""
 import functools
+import hashlib
 import inspect
 import ipaddress
 import json
@@ -9,6 +10,7 @@ import sys
 import threading
 import time
 import urllib.error
+from collections import Counter
 import urllib.request
 from datetime import datetime, timezone
 from html.parser import HTMLParser
@@ -22,7 +24,7 @@ mcp = MCPServer("lab-tools")
 # 스킴, 호스트, 포트를 한 문자열로 묶어 완전히 일치할 때만 허용한다.
 # 파서가 포트나 호스트를 어떻게 해석하는지에 기대지 않기 위해서다.
 ALLOWED_ORIGINS = {"http://127.0.0.1:3000", "http://localhost:3000"}
-MAX_BODY = 4000  # 에이전트에게 돌려줄 본문 최대 길이(바이트)
+MAX_BODY = 4000  # http_get이 원문을 그대로 돌려주는 크기(바이트). 이보다 크면 구조만 돌려준다
 AUDIT_LOG = Path(__file__).resolve().parent / "logs" / "audit.jsonl"  # 실행 위치와 무관하게 고정
 _audit_lock = threading.Lock()  # 동시 호출에서 줄이 섞이지 않게 한다
 
@@ -39,7 +41,15 @@ LINK_ATTRS = {"a": "href", "link": "href", "script": "src",
 SKIP_SCHEMES = ("javascript:", "data:", "mailto:", "tel:", "blob:")
 STATIC_EXTS = (".js", ".mjs", ".css", ".map", ".png", ".jpg", ".jpeg", ".gif", ".svg",
                ".ico", ".webp", ".woff", ".woff2", ".ttf", ".eot", ".otf", ".mp3", ".mp4")
-FIND_KINDS = ("api_paths", "urls")  # 에이전트는 이 중에서 고르기만 한다. 패턴은 아래에 고정
+FIND_KINDS = ("api_paths", "urls", "js_extra", "map_sources")  # 에이전트는 고르기만 한다. 패턴은 아래에 고정
+JSON_MAX_DEPTH = 6  # JSON 구조 요약에서 들어가는 깊이 상한
+JSON_MAX_LINES = 1000  # JSON 구조 요약에서 만드는 줄 수 상한(작업량 제한. 표시는 MAX_RESULTS까지)
+HTTP_METHODS = ("get", "post", "put", "patch", "delete")
+JS_MAX_CANDIDATES = 5000  # js_extra에서 패턴 하나당 살펴보는 후보 수 상한(작업량 제한)
+# js_extra 쿼리 파라미터 이름: 주소처럼 생긴 문자열(괄호, 쉼표, +, 공백 없음)에서만 찾는다
+_QUERYISH_RE = re.compile(r"[A-Za-z0-9_\-./:?=&%~\[\]]+")
+_PARAM_NAME_RE = re.compile(r"[?&]([A-Za-z0-9_\-\[\]]{1,60})=")
+_OBJ_KEY_RE = re.compile(r"(?:^|[{,])\s*(?:\"([A-Za-z0-9_\-]{1,60})\"|'([A-Za-z0-9_\-]{1,60})'|([A-Za-z_$][A-Za-z0-9_$]{0,59}))\s*:")
 # 중첩 반복이 없는 문자 집합 하나짜리 패턴이고, MAX_ITEM_LEN 이하 토큰에만 fullmatch로 쓴다
 _PATH_RE = re.compile(r"/[A-Za-z0-9_\-./:?=&%~]+")
 _URL_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
@@ -121,16 +131,17 @@ def _status_block(resp) -> str:
     return block
 
 
-def _fetch_text(url: str) -> tuple[str, str | None, str]:
-    """본문을 MAX_READ까지 읽어 (요약 한 줄, 본문 문자열, 상태·헤더 블록)을 돌려준다.
-    텍스트 계열이 아니면 본문을 읽지 않고 본문 자리에 None을 돌려준다."""
+def _fetch_text(url: str) -> tuple[str, str | None, str, str]:
+    """본문을 MAX_READ까지 읽어 (요약 한 줄, 본문 문자열, 상태·헤더 블록, Content-Type)을 돌려준다.
+    텍스트 계열이 아니면 본문을 읽지 않고 본문 자리에 None을 돌려준다.
+    요약 한 줄에는 본문 해시를 넣는다. 메인 페이지와 같은 응답인지 비교하는 데 쓴다."""
     resp = _open(url)
     status = _status_block(resp)
     ctype = resp.headers.get("Content-Type", "")
     clen = resp.headers.get("Content-Length", "없음")
     head = f"HTTP {resp.getcode()} | Content-Type: {ctype or '없음'} | Content-Length: {clen}"
     if not ctype.lower().startswith(TEXT_TYPES):
-        return f"{head} | 텍스트가 아니라서 본문을 읽지 않음", None, status
+        return f"{head} | 텍스트가 아니라서 본문을 읽지 않음", None, status, ctype
     chunks, size, cut = [], 0, "아니오"
     deadline = time.monotonic() + READ_DEADLINE
     while True:
@@ -146,8 +157,11 @@ def _fetch_text(url: str) -> tuple[str, str | None, str]:
             break
         chunks.append(chunk)
         size += len(chunk)
-    text = b"".join(chunks).decode("utf-8", errors="replace")
-    return f"{head} | 읽은 크기: {size}바이트 | 본문 잘림: {cut}", text, status
+    raw = b"".join(chunks)
+    digest = hashlib.sha256(raw).hexdigest()[:16]
+    text = raw.decode("utf-8", errors="replace")
+    return (f"{head} | 읽은 크기: {size}바이트 | 본문 잘림: {cut} | 본문 해시(sha256 앞 16자): {digest}",
+            text, status, ctype)
 
 
 def _clean_item(item: str) -> bool:
@@ -265,6 +279,289 @@ def _listing(title: str, items: list[str]) -> str:
     return "\n".join([f"{title}: 총 {len(items)}개 중 {len(shown)}개 표시{note}", *shown])
 
 
+# --- http_get 본문 요약: 서버가 끝까지 읽고 구조만 돌려준다 ---
+
+def _json_type(value) -> str:
+    if value is None:
+        return "null"
+    if isinstance(value, bool):  # bool은 int의 하위 타입이라 먼저 본다
+        return "bool"
+    if isinstance(value, (int, float)):
+        return "number"
+    if isinstance(value, str):
+        return "string"
+    if isinstance(value, list):
+        return "array"
+    return "object"
+
+
+def _json_shape(data) -> list[str]:
+    """JSON의 구조만 줄 단위로 만든다. 값은 하나도 넣지 않는다.
+    배열은 요소를 합쳐 한 번만 보여주고, 객체 필드는 몇 개 요소에 있는지 센다."""
+    lines = []
+    queue = [("$", [data], "", 0)]  # (경로, 그 경로에 있는 값들, 필드가 있는 비율 표시, 깊이)
+    while queue and len(lines) < JSON_MAX_LINES:
+        path, values, presence, depth = queue.pop(0)
+        types = Counter(_json_type(v) for v in values)
+        kinds = (", ".join(f"{t} {n}개" for t, n in types.items()) if len(types) > 1
+                 else next(iter(types)))
+        arrays = [v for v in values if isinstance(v, list)]
+        objects = [v for v in values if isinstance(v, dict)]
+        detail = []
+        if arrays:
+            lengths = [len(a) for a in arrays]
+            detail.append(f"길이 {lengths[0]}" if len(lengths) == 1
+                          else f"길이 {min(lengths)}~{max(lengths)}")
+        if objects:
+            detail.append(f"필드 {len({k for o in objects for k in o})}개")
+        extra = f" ({', '.join(detail)})" if detail else ""
+        lines.append(f"{path}: {kinds}{extra}{presence}")
+        if depth >= JSON_MAX_DEPTH:
+            continue
+        if objects:
+            seen = {}
+            for obj in objects:
+                for key in obj:
+                    seen[key] = seen.get(key, 0) + 1
+            for key, count in seen.items():
+                # 필드 이름도 대상이 정한 문자열이라 길거나 공백이 섞이면 이름을 싣지 않는다
+                name = key if _clean_item(key) else f"[이름 생략: {len(key)}자]"
+                mark = "" if count == len(objects) else f" [{len(objects)}개 중 {count}개에 있음]"
+                queue.append((f"{path}.{name}", [o[key] for o in objects if key in o],
+                              mark, depth + 1))
+        if arrays:
+            elements = [e for a in arrays for e in a]
+            if elements:
+                queue.append((f"{path}[]", elements, "", depth + 1))
+    return lines
+
+
+def _html_summary(text: str, base_url: str) -> list[str]:
+    """제목, 태그별 링크 수, a·form 링크 목록(디렉터리 목록의 파일 이름이 여기 나온다)."""
+    local, external, skipped, title, _ = _parse_html(text, base_url)
+    by_tag = Counter(item.split("\t", 1)[0] for item in local)
+    counts = ", ".join(f"{tag} {n}" for tag, n in by_tag.items()) or "없음"
+    anchors = [item for item in local if item.startswith(("a\t", "form\t"))]
+    return [
+        f"제목: {title}",
+        f"범위 안 링크 수(태그별): {counts} | 범위 밖 링크: {len(external)}개 | 건너뛴 항목: {skipped}개",
+        _listing("범위 안 a·form 링크(태그, 주소)", anchors),
+    ]
+
+
+def _body_summary(text: str, ctype: str, base_url: str) -> list[str]:
+    """http_get이 돌려줄 본문 부분. JSON은 구조만, HTML은 구조와 (작으면) 원문, 그 밖은 원문 앞부분."""
+    raw = text.encode("utf-8")
+    lowered = ctype.lower()
+    if "json" in lowered or text.lstrip()[:1] in ("{", "["):
+        try:
+            data = json.loads(text)
+        except (ValueError, RecursionError):  # JSON이 아니거나 깨졌으면 아래 텍스트 처리로 간다
+            pass
+        else:
+            return [_listing("JSON 구조(값은 돌려주지 않음)", _json_shape(data))]
+    if "html" in lowered:
+        lines = _html_summary(text, base_url)
+        if len(raw) <= MAX_BODY:
+            return [*lines, "", "본문(작은 응답이라 원문 표시):", text]
+        return [*lines, f"본문: {len(raw)}바이트라 원문은 돌려주지 않음(구조만 표시)"]
+    if len(raw) <= MAX_BODY:
+        return ["본문:", text]
+    preview = raw[:MAX_BODY].decode("utf-8", errors="ignore")
+    return [f"본문 앞 {MAX_BODY}바이트(전체 {len(raw)}바이트, 잘림):", preview]
+
+
+# --- find_in_page(kind="js_extra"): 요청 없이 JS 코드만 읽어 쓰임새를 뽑는다 ---
+
+def _expression(text: str, start: int, stops: str) -> str | None:
+    """start부터 깊이 0의 stops 문자나 닫는 괄호가 나올 때까지를 잘라 낸다.
+    따옴표 안은 건너뛴다. MAX_ITEM_LEN 안에서 끝나지 않으면 None."""
+    depth, quote, i = 0, None, start
+    limit = min(len(text), start + MAX_ITEM_LEN + 1)
+    while i < limit:
+        c = text[i]
+        if quote:
+            if c == "\\":
+                i += 2
+                continue
+            if c == quote:
+                quote = None
+        elif c in "\"'`":
+            quote = c
+        elif c in "([{":
+            depth += 1
+        elif c in ")]}":
+            if depth == 0:
+                return text[start:i]
+            depth -= 1
+        elif depth == 0 and c in stops:
+            return text[start:i]
+        i += 1
+    return None
+
+
+def _literals(expr: str) -> list[str]:
+    """식 안의 따옴표 문자열 내용만 모은다."""
+    found, quote, buf = [], None, []
+    for c in expr:
+        if quote:
+            if c == quote:
+                found.append("".join(buf))
+                quote, buf = None, []
+            else:
+                buf.append(c)
+        elif c in "\"'`":
+            quote = c
+    return found
+
+
+def _has_path_literal(expr: str) -> bool:
+    """식 안에 '/'가 든 따옴표 문자열이 있는가."""
+    return any("/" in lit for lit in _literals(expr))
+
+
+def _looks_like_path(expr: str) -> bool:
+    """경로 문자열이 있거나, host·url 같은 기준 주소 변수를 쓰는 식인가."""
+    return _has_path_literal(expr) or any(
+        _BASE_NAME_FULL_RE.fullmatch(name) for name in re.findall(r"[A-Za-z_$][A-Za-z0-9_$]*", expr))
+
+
+def _method_calls(text: str) -> list[str]:
+    """.get( .post( .put( .patch( .delete( 의 첫 인자 식 중 경로로 보이는 것."""
+    found = []
+    for method in HTTP_METHODS:
+        needle, pos, tried = f".{method}(", 0, 0
+        while tried < JS_MAX_CANDIDATES and (pos := text.find(needle, pos)) >= 0:
+            pos += len(needle)
+            tried += 1
+            expr = _expression(text, pos, ",")
+            if expr is None or not _looks_like_path(expr):
+                continue
+            item = f"{method.upper()}\t{''.join(expr.split())}"
+            if _clean_item(item.replace("\t", "")):
+                found.append((pos, item))
+    found.sort()
+    return list(dict.fromkeys(item for _, item in found))
+
+
+_ASSIGN_RE = re.compile(r"\.([A-Za-z_$][A-Za-z0-9_$]{0,40})=(?!=)")
+_BASE_NAME_FULL_RE = re.compile(r"[A-Za-z0-9_$]*(?:host|url|api|base|endpoint)[A-Za-z0-9_$]*",
+                                re.IGNORECASE)
+
+
+def _base_assignments(text: str) -> list[str]:
+    """this.host = this.hostServer + "/api/Products" 처럼 경로 앞부분을 담는 대입."""
+    found = {}
+    for match in _ASSIGN_RE.finditer(text):
+        name = match.group(1)
+        if not _BASE_NAME_FULL_RE.fullmatch(name):
+            continue
+        expr = _expression(text, match.end(), ",;")
+        if expr is None or not _has_path_literal(expr):
+            continue
+        item = f"{name}={''.join(expr.split())}"
+        if _clean_item(item):
+            found.setdefault(item)
+    return list(found)
+
+
+def _param_names(text: str) -> list[str]:
+    """쿼리 파라미터 이름. 따옴표 문자열 안의 ?이름= &이름= 과 params:{이름:...} 객체의 키."""
+    found = {}
+    for token in text.replace('"', "\n").replace("'", "\n").replace("`", "\n").split("\n"):
+        if (len(token) > MAX_ITEM_LEN or "=" not in token
+                or not token.startswith(("/", "?", "&", "http")) or not _QUERYISH_RE.fullmatch(token)):
+            continue
+        where = token.partition("?")[0] if token.startswith("/") else "(경로 없음)"
+        for match in _PARAM_NAME_RE.finditer(token):
+            found.setdefault(f"{match.group(1)}\t{where if _clean_item(where) else '(경로 생략)'}")
+    pos, tried = 0, 0
+    while tried < JS_MAX_CANDIDATES and (pos := text.find("params:{", pos)) >= 0:
+        pos += len("params:")
+        tried += 1
+        body = _expression(text, pos + 1, "")  # 여는 { 다음부터 짝이 맞는 } 앞까지
+        if body is None:
+            continue
+        for match in _OBJ_KEY_RE.finditer("{" + body):
+            key = next(g for g in match.groups() if g)
+            found.setdefault(f"{key}\t(params 객체)")
+    return list(found)
+
+
+def _sourcemap_urls(text: str, base_url: str) -> list[str]:
+    """sourceMappingURL= 뒤의 주소. 범위 안/밖을 표시한다. data: 인라인 소스맵은 내용을 싣지 않는다."""
+    found, pos, marker, tried = {}, 0, "sourceMappingURL=", 0
+    while tried < JS_MAX_CANDIDATES and (pos := text.find(marker, pos)) >= 0:
+        pos += len(marker)
+        tried += 1
+        end = pos
+        while (end < len(text) and end - pos <= MAX_ITEM_LEN
+               and not text[end].isspace() and text[end] not in "\"'`*"):
+            end += 1
+        value = text[pos:end]
+        if value.startswith("data:"):
+            found.setdefault("인라인(data:) 소스맵: 내용은 돌려주지 않음")
+            continue
+        if not value:
+            continue
+        try:
+            absolute = urljoin(base_url, value)
+        except ValueError:
+            continue
+        if _clean_item(absolute):
+            found.setdefault(f"{'범위 안' if _in_scope(absolute) else '범위 밖'}\t{absolute}")
+    return list(found)
+
+
+def _js_extra(text: str, base_url: str) -> list[str]:
+    return [
+        _listing("메서드 호출(메서드, 첫 인자 식). 요청은 보내지 않았다", _method_calls(text)),
+        _listing("기준 주소 대입(이름=식)", _base_assignments(text)),
+        _listing("쿼리 파라미터 이름(이름, 나온 곳)", _param_names(text)),
+        _listing("소스맵 주소", _sourcemap_urls(text, base_url)),
+    ]
+
+
+# --- find_in_page(kind="map_sources"): 소스맵에서 원본 파일 목록만 ---
+
+def _map_sources(text: str) -> list[str]:
+    """sources 배열(원본 파일 경로)만 돌려준다. sourcesContent(원본 소스 내용)는 있는지만 알린다.
+    5MB 상한에 잘려 JSON 전체가 깨져도 sources 배열만 따로 해석해 본다."""
+    sources, how = None, "전체 JSON"
+    try:
+        data = json.loads(text)
+    except (ValueError, RecursionError):
+        data = None
+    if isinstance(data, dict):
+        sources = data.get("sources")
+        has_content = "예" if data.get("sourcesContent") else "아니오"
+    else:
+        how = "일부만 해석(sources 배열만)"
+        has_content = "예" if '"sourcesContent"' in text else "아니오"
+        key = text.find('"sources"')
+        bracket = text.find("[", key) if key >= 0 else -1
+        if bracket >= 0 and text[key + len('"sources"'):bracket].strip() == ":":
+            try:
+                sources, _ = json.JSONDecoder().raw_decode(text, bracket)
+            except (ValueError, RecursionError):
+                sources = None
+    if not isinstance(sources, list):
+        return ["소스맵 형식이 아니거나 sources 배열을 찾지 못함"]
+    names = [s for s in sources if isinstance(s, str)]
+    clean = [s for s in names if _clean_item(s)]
+    folders = Counter()
+    for name in clean:
+        parts = re.sub(r"^[A-Za-z]+:/+", "", name).lstrip("./").split("/")[:-1]
+        folders["/".join(parts[:3]) or "(최상위)"] += 1
+    return [
+        f"해석 방식: {how} | 원본 파일 수: {len(names)}개 | "
+        f"원본 소스 내용(sourcesContent) 포함: {has_content} (내용은 돌려주지 않음)",
+        f"이름이 길거나 공백이 섞여 뺀 항목: {len(names) - len(clean)}개",
+        _listing("폴더별 파일 수(앞 3단계)", [f"{d}\t{n}" for d, n in folders.most_common()]),
+        _listing("원본 파일 목록", clean),
+    ]
+
+
 def _write_audit(record: dict) -> None:
     """감사 기록 한 줄을 덧붙인다. 실패해도 도구 호출을 막지 않고 stderr에만 알린다(fail-open)."""
     try:
@@ -330,12 +627,17 @@ def port_scan(target: str, ports: str = "1-10000") -> str:
 @mcp.tool()
 @_audited
 def http_get(url: str) -> str:
-    """localhost 웹 서비스에 GET 요청을 한 번 보내고 상태 코드, 응답 헤더, 본문 앞부분을 돌려준다.
+    """localhost 웹 서비스에 GET 요청을 한 번 보내고 상태 코드, 응답 헤더, 본문 요약을 돌려준다.
+    본문은 서버가 끝까지(최대 5MB) 읽고 본문 해시를 붙인다.
+    JSON은 값 없이 구조(항목 수, 필드 이름, 타입)만 돌려준다.
+    HTML은 제목과 a·form 링크 목록(디렉터리 목록의 파일 이름 포함), 4000바이트 이하면 원문도 돌려준다.
+    그 밖의 텍스트는 4000바이트 이하면 원문, 넘으면 앞 4000바이트.
     리다이렉트는 따라가지 않고 Location 헤더로만 보여준다."""
-    resp = _open(url)
-    body = resp.read(MAX_BODY).decode("utf-8", errors="replace")
-    headers = "\n".join(f"{k}: {v}" for k, v in resp.headers.items())
-    return f"HTTP {resp.getcode()}\n{headers}\n\n{body}"
+    head, text, status, ctype = _fetch_text(url)
+    lines = [DATA_NOTICE, status, "", head]
+    if text is not None:
+        lines += _body_summary(text, ctype, url)
+    return "\n".join(lines)
 
 
 @mcp.tool()
@@ -346,7 +648,7 @@ def extract_links(url: str) -> str:
     인라인 <script> 안의 api_paths(find_in_page와 같은 기준). HTML은 최대 5MB까지 읽는다.
     본문 자체와 외부 자바스크립트 파일의 내용은 돌려주지 않는다. 범위 밖 주소는 목록으로만 보여준다."""
     _check_url(url)
-    head, text, status = _fetch_text(url)
+    head, text, status, _ = _fetch_text(url)
     if text is None:
         return "\n".join([DATA_NOTICE, status, "", head])
     local, external, skipped, title, inline = _parse_html(text, url)
@@ -364,16 +666,27 @@ def extract_links(url: str) -> str:
 @_audited
 def find_in_page(url: str, kind: str) -> str:
     """localhost 웹 자원에 GET을 한 번 보내고, 본문 전체(최대 5MB)에서 정해진 종류의 문자열만 찾아 돌려준다.
-    kind는 둘 중 하나: "api_paths"(따옴표 안의 '/'로 시작하는 경로, 정적 파일 제외),
-    "urls"(http:// 또는 https:// 주소). 패턴은 서버에 고정돼 있어 직접 지정할 수 없다."""
+    kind는 넷 중 하나. 패턴은 서버에 고정돼 있어 직접 지정할 수 없다.
+    - "api_paths": 따옴표 안의 '/'로 시작하는 경로, 정적 파일 제외
+    - "urls": http:// 또는 https:// 주소
+    - "js_extra": 자바스크립트에서 메서드 호출(.get/.post/.put/.patch/.delete의 첫 인자),
+      기준 주소 대입(this.host=... 등), 쿼리 파라미터 이름, sourceMappingURL. 코드를 읽기만 한다
+    - "map_sources": 소스맵(.map)에서 원본 파일 목록과 개수. 원본 소스 내용은 돌려주지 않는다"""
     if kind not in FIND_KINDS:
         raise ValueError(f"허용되지 않는 kind: {kind!r} (가능: {', '.join(FIND_KINDS)})")
     _check_url(url)
-    head, text, _ = _fetch_text(url)
+    head, text, _, _ = _fetch_text(url)
     if text is None:
         return head
-    items =_api_paths_from_text(text) if kind == "api_paths" else _urls_from_text(text)
-    return "\n".join([DATA_NOTICE, head, _listing(f"kind={kind}", items)])
+    if kind == "api_paths":
+        body = [_listing(f"kind={kind}", _api_paths_from_text(text))]
+    elif kind == "urls":
+        body = [_listing(f"kind={kind}", _urls_from_text(text))]
+    elif kind == "js_extra":
+        body = _js_extra(text, url)
+    else:
+        body = _map_sources(text)
+    return "\n".join([DATA_NOTICE, head, *body])
 
 
 if __name__ == "__main__":

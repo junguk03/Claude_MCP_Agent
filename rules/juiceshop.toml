@@ -1,0 +1,44 @@
+# lab-tools 규칙 파일 (Juice Shop 기준)
+# 서버(server.py)가 시작할 때 이 파일을 읽고 강제한다. 형식이 틀리면 서버가 뜨지 않는다.
+# 코드에 고정된 상한(루프백 주소, 127.0.0.1:3000·localhost:3000, GET만, 요청 300회)보다
+# 넓힐 수는 없고 좁히기만 할 수 있다. 바꾸면 감사 로그의 규칙 해시가 달라진다.
+
+name = "juiceshop"
+
+[scan]
+# port_scan이 받아주는 대상. 루프백 IP만 쓸 수 있다
+targets = ["127.0.0.1"]
+
+[web]
+# 웹 요청을 보낼 수 있는 출처(스킴://호스트:포트). 완전히 같아야 한다
+origins = ["http://127.0.0.1:3000", "http://localhost:3000"]
+# 보낼 수 있는 메서드. 지금 서버는 GET만 지원한다
+methods = ["GET"]
+# false면 ?가 붙은 주소를 거부한다. 쿼리 이름은 js_extra 결과로 기록만 한다
+allow_query = false
+
+[limits]
+# http_get + extract_links + find_in_page를 합친 요청 수. port_scan은 세지 않는다
+requests = 120
+# true면 같은 요청을 두 번 보내지 못한다.
+# 끝의 /는 떼고 비교한다. http_get과 extract_links는 같은 요청으로 본다
+deny_repeat = true
+
+[block]
+# 경로 이름에 이 단어가 들어가면 요청을 거부한다
+# token: 경로를 /, -, _, ., camelCase 경계에서 나눈 조각이 단어와 같을 때만 막는다(saved는 통과)
+# substring: 글자 단위로 들어 있으면 막는다(saved도 막힘)
+match = "token"
+words = [
+  "save", "apply", "change", "reset", "delete", "erasure", "upload", "repeat",
+  "listen", "mint", "enable", "disable", "setup", "subscribe", "logout",
+  "remove", "create", "update", "send",
+]
+
+[state_hint]
+# http_get 응답 본문(4000바이트 이하)에 이 단어가 따로 있으면
+# [상태 변경 문구 감지]를 붙이고 감사 로그에 남긴다. 요청을 막지는 않는다
+words = [
+  "created", "updated", "deleted", "removed", "saved", "started", "stopped",
+  "listener", "subscribed", "registered", "enabled", "disabled", "minted", "sent",
+]

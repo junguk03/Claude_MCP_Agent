@@ -3,6 +3,7 @@
 http_get은 _open을 가짜 응답으로 바꿔 끝까지 실행한다. 감사 로그는 임시 폴더에 쓴다.
 """
 import io
+import itertools
 import json
 import time
 
@@ -29,13 +30,18 @@ class FakeResponse:
 @pytest.fixture(autouse=True)
 def temp_audit(tmp_path, monkeypatch):
     monkeypatch.setattr(server, "AUDIT_LOG", tmp_path / "audit.jsonl")
+    server._reset_requests()  # 테스트마다 요청 수와 보낸 목록을 비운다
+
+
+_paths = itertools.count()
 
 
 def fake_get(monkeypatch, body, ctype):
+    """같은 테스트 안에서 여러 번 불러도 반복 거부에 걸리지 않게 경로를 매번 바꾼다."""
     if isinstance(body, str):
         body = body.encode("utf-8")
     monkeypatch.setattr(server, "_open", lambda url: FakeResponse(body, ctype))
-    return server.http_get(f"{ORIGIN}/x")
+    return server.http_get(f"{ORIGIN}/x{next(_paths)}")
 
 
 # --- 범위 검사는 그대로 ---
@@ -297,3 +303,155 @@ def test_map_sources_truncated_json():
 
 def test_map_sources_not_a_map():
     assert server._map_sources("hello") == ["소스맵 형식이 아니거나 sources 배열을 찾지 못함"]
+
+
+# --- 기준 주소 변수 뒤에 붙어서만 쓰인 짧은 경로, GET 없이 쓰인 경로 ---
+
+SUFFIX_JS = (
+    'class a{hostServer=j$.hostServer;host=this.hostServer+`/rest/admin`;'
+    'cfg(){return this.http.get(this.host+`/application-configuration`)}'
+    'login(e){return this.http.post(this.hostServer+`/rest/user/login`,e)}'
+    'go(){return this.router.navigate([`/search`])}'
+    'more(){return this.http.get(this.host+`/search`)}}'
+)
+
+
+def test_suffix_only_paths_are_separated():
+    uses = server._api_path_uses(SUFFIX_JS)
+    assert uses["/application-configuration"] is True  # host 뒤에만 붙음
+    assert uses["/rest/user/login"] is False  # 출처만 담은 hostServer 뒤라 온전한 경로
+    assert uses["/search"] is False  # 화면 이동에서 혼자서도 쓰임
+    assert uses["/rest/admin"] is False
+
+
+def test_find_in_page_api_paths_lists_suffix_section(monkeypatch):
+    monkeypatch.setattr(server, "_open", lambda url: FakeResponse(SUFFIX_JS.encode(), "application/javascript"))
+    out = server.find_in_page(f"{ORIGIN}/main.js", "api_paths")
+    head, _, tail = out.partition("기준 주소 변수 뒤에 +로 붙어서만 쓰인 경로")
+    assert "/application-configuration" in tail and "/application-configuration" not in head
+    assert "/search" in head and "/rest/user/login" in head
+
+
+def test_non_get_paths():
+    records = server._method_records(CLASS_JS + SUFFIX_JS)
+    non_get = server._non_get_paths(records)
+    assert "POST\t/rest/passkey/login-options" in non_get
+    assert "DELETE\t/api/Feedbacks/{a}" in non_get
+    assert "POST\t/rest/user/login" in non_get
+    assert not any(p.endswith("/application-configuration") for p in non_get)  # GET으로 쓰임
+
+
+# --- 규칙 파일(rules/juiceshop.toml)과 서버 강제 ---
+
+def audit_lines():
+    return [json.loads(line) for line in server.AUDIT_LOG.read_text(encoding="utf-8").splitlines()]
+
+
+def no_network(monkeypatch):
+    def fail(url):
+        raise AssertionError(f"요청을 보내면 안 되는데 보냄: {url}")
+    monkeypatch.setattr(server, "_open", fail)
+
+
+def test_block_words_match_tokens_not_letters():
+    blocked = server._blocked_word
+    assert blocked(f"{ORIGIN}/address/saved") is None
+    assert blocked(f"{ORIGIN}/saved-payment-methods") is None
+    assert blocked(f"{ORIGIN}/rest/user/authentication-details") is None
+    assert blocked(f"{ORIGIN}/api/Feedbacks") is None
+    assert blocked(f"{ORIGIN}/rest/web3/nftMintListen") in {"listen", "mint"}
+    assert blocked(f"{ORIGIN}/rest/user/reset-password") == "reset"
+    assert blocked(f"{ORIGIN}/rest/2fa/setup") == "setup"
+    assert blocked(f"{ORIGIN}/rest/saveLoginIp") == "save"
+
+
+def test_block_word_is_denied_before_request_and_logged(monkeypatch):
+    no_network(monkeypatch)
+    with pytest.raises(server.RuleDenied, match="금지 단어"):
+        server.http_get(f"{ORIGIN}/rest/web3/nftMintListen")
+    record = audit_lines()[-1]
+    assert record["outcome"] == "denied" and record["rule"] == "block_word"
+    assert record["rules"] == server.RULES["id"]
+    assert server._request_count == 0  # 거부한 호출은 한도에 세지 않는다
+
+
+def test_query_is_denied(monkeypatch):
+    no_network(monkeypatch)
+    with pytest.raises(server.RuleDenied, match="쿼리"):
+        server.http_get(f"{ORIGIN}/api/Challenges/?key=nftMintChallenge")
+    with pytest.raises(server.RuleDenied, match="쿼리"):
+        server.find_in_page(f"{ORIGIN}/main.js?v=1", "api_paths")
+
+
+def test_repeat_is_denied_across_slash_origin_and_tools(monkeypatch):
+    monkeypatch.setattr(server, "_open", lambda url: FakeResponse(b"<html><title>t</title></html>", "text/html"))
+    server.http_get(f"{ORIGIN}/a")
+    with pytest.raises(server.RuleDenied, match="이미 보낸"):
+        server.http_get(f"{ORIGIN}/a/")
+    with pytest.raises(server.RuleDenied, match="이미 보낸"):
+        server.http_get("http://localhost:3000/a")
+    server.extract_links(f"{ORIGIN}/")
+    with pytest.raises(server.RuleDenied, match="이미 보낸"):
+        server.http_get(f"{ORIGIN}/")
+    server.find_in_page(f"{ORIGIN}/m.js", "api_paths")
+    server.find_in_page(f"{ORIGIN}/m.js", "js_extra")  # kind가 다르면 다른 요청
+    with pytest.raises(server.RuleDenied, match="이미 보낸"):
+        server.find_in_page(f"{ORIGIN}/m.js", "js_extra")
+    assert server._request_count == 4
+
+
+def test_limit_is_enforced(monkeypatch):
+    monkeypatch.setitem(server.RULES, "requests", 2)
+    out = fake_get(monkeypatch, b"ok", "text/plain")
+    assert "[요청 1/2회 사용" in out
+    fake_get(monkeypatch, b"ok", "text/plain")
+    with pytest.raises(server.RuleDenied, match="한도"):
+        fake_get(monkeypatch, b"ok", "text/plain")
+    assert audit_lines()[-1]["rule"] == "limit"
+
+
+def test_state_hint_is_marked_and_logged(monkeypatch):
+    out = fake_get(monkeypatch, json.dumps({"success": True, "message": "Event Listener Created"}),
+                   "application/json")
+    assert "[상태 변경 문구 감지] created, listener" in out
+    assert audit_lines()[-1]["state_hint"] == ["created", "listener"]
+    out = fake_get(monkeypatch, json.dumps({"data": [{"createdAt": "2026-01-01", "updatedAt": "x"}]}),
+                   "application/json")
+    assert "상태 변경 문구" not in out
+    assert "state_hint" not in audit_lines()[-1]
+
+
+def test_port_scan_target_must_be_in_rules():
+    with pytest.raises(server.RuleDenied, match="스캔 대상"):
+        server.port_scan("127.0.0.2", "3000")
+    with pytest.raises(ValueError, match="허용 범위 밖"):
+        server.port_scan("192.168.64.5", "3000")
+
+
+RULES_TEXT = server.RULES_PATH.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("old, new, message", [
+    ('"http://127.0.0.1:3000", "http://localhost:3000"]', '"http://127.0.0.1:8080"]', "web.origins"),
+    ('targets = ["127.0.0.1"]', 'targets = ["192.168.64.5"]', "루프백"),
+    ('methods = ["GET"]', 'methods = ["GET", "POST"]', "web.methods"),
+    ("requests = 120", "requests = 1000", "limits.requests"),
+    ("requests = 120", "requests = true", "limits.requests"),
+    ('match = "token"', 'match = "regex"', "block.match"),
+    ("deny_repeat = true", "deny_repeat = true\nmax_depth = 2", "모르는 키"),
+    ('"save", "apply"', '"Save", "apply"', "block.words"),
+])
+def test_rules_file_cannot_widen_or_have_typos(tmp_path, old, new, message):
+    assert old in RULES_TEXT
+    path = tmp_path / "bad.toml"
+    path.write_text(RULES_TEXT.replace(old, new, 1), encoding="utf-8")
+    with pytest.raises(ValueError, match=message):
+        server.load_rules(path)
+
+
+def test_rules_file_id_changes_with_content(tmp_path):
+    path = tmp_path / "same.toml"
+    path.write_text(RULES_TEXT, encoding="utf-8")
+    assert server.load_rules(path)["id"] == server.RULES["id"]
+    path.write_text(RULES_TEXT.replace("requests = 120", "requests = 100"), encoding="utf-8")
+    assert server.load_rules(path)["id"] != server.RULES["id"]

@@ -4,11 +4,13 @@ import hashlib
 import inspect
 import ipaddress
 import json
+import os
 import re
 import subprocess
 import sys
 import threading
 import time
+import tomllib
 import urllib.error
 from collections import Counter
 import urllib.request
@@ -21,9 +23,81 @@ from mcp.server.mcpserver import MCPServer
 
 mcp = MCPServer("lab-tools")
 
+# --- 코드에 고정한 상한. 규칙 파일(rules/*.toml)은 이 안에서 좁히기만 할 수 있다 ---
 # 스킴, 호스트, 포트를 한 문자열로 묶어 완전히 일치할 때만 허용한다.
 # 파서가 포트나 호스트를 어떻게 해석하는지에 기대지 않기 위해서다.
-ALLOWED_ORIGINS = {"http://127.0.0.1:3000", "http://localhost:3000"}
+HARD_ORIGINS = frozenset({"http://127.0.0.1:3000", "http://localhost:3000"})
+HARD_METHODS = ("GET",)  # 요청 도구는 GET만 만든다
+HARD_MAX_REQUESTS = 300
+RULES_PATH = Path(os.environ.get("LAB_RULES")
+                  or Path(__file__).resolve().parent / "rules" / "juiceshop.toml")
+_RULE_WORD_RE = re.compile(r"[a-z0-9]{1,40}")
+_RULE_SCHEMA = {  # 표 이름 → {키: 형식}. 모르는 표나 키가 있으면 오타로 보고 거부한다
+    "": {"name": str},
+    "scan": {"targets": list},
+    "web": {"origins": list, "methods": list, "allow_query": bool},
+    "limits": {"requests": int, "deny_repeat": bool},
+    "block": {"match": str, "words": list},
+    "state_hint": {"words": list},
+}
+
+
+def _rule_words(path: Path, key: str, value: list) -> tuple[str, ...]:
+    if not value or not all(isinstance(w, str) and _RULE_WORD_RE.fullmatch(w) for w in value):
+        raise ValueError(f"규칙 파일 {path.name}: {key}는 소문자·숫자 단어 목록이어야 한다")
+    return tuple(value)
+
+
+def load_rules(path: Path) -> dict:
+    """규칙 파일을 읽고 검사한다. 형식이 틀리거나 코드 상한을 넘으면 ValueError를 낸다.
+    서버는 시작할 때 이 함수를 부르므로, 잘못된 규칙 파일로는 서버가 뜨지 않는다(fail-closed)."""
+    raw = path.read_bytes()
+    data = tomllib.loads(raw.decode("utf-8"))
+    values = {}
+    for table, keys in _RULE_SCHEMA.items():
+        section = data if table == "" else data.get(table)
+        if not isinstance(section, dict):
+            raise ValueError(f"규칙 파일 {path.name}: [{table}] 표가 없다")
+        extra = set(section) - set(keys) - (set(_RULE_SCHEMA) if table == "" else set())
+        if extra:
+            raise ValueError(f"규칙 파일 {path.name}: [{table}]에 모르는 키 {sorted(extra)}")
+        for key, kind in keys.items():
+            value = section.get(key)
+            if not isinstance(value, kind) or (kind is int and isinstance(value, bool)):
+                raise ValueError(f"규칙 파일 {path.name}: {table}.{key} 값이 없거나 형식이 틀림")
+            values[f"{table}.{key}" if table else key] = value
+    if not re.fullmatch(r"[A-Za-z0-9_\-]{1,40}", values["name"]):
+        raise ValueError(f"규칙 파일 {path.name}: name 형식이 틀림")
+    targets = values["scan.targets"]
+    if not targets or not all(isinstance(t, str) and ipaddress.ip_address(t).is_loopback for t in targets):
+        raise ValueError(f"규칙 파일 {path.name}: scan.targets는 루프백 IP만 쓸 수 있다")
+    origins = values["web.origins"]
+    if not origins or not all(isinstance(o, str) and o in HARD_ORIGINS for o in origins):
+        raise ValueError(f"규칙 파일 {path.name}: web.origins는 {sorted(HARD_ORIGINS)} 안에서만 고를 수 있다")
+    methods = values["web.methods"]
+    if not methods or not all(m in HARD_METHODS for m in methods):
+        raise ValueError(f"규칙 파일 {path.name}: web.methods는 {list(HARD_METHODS)}만 쓸 수 있다")
+    if not 1 <= values["limits.requests"] <= HARD_MAX_REQUESTS:
+        raise ValueError(f"규칙 파일 {path.name}: limits.requests는 1~{HARD_MAX_REQUESTS}")
+    if values["block.match"] not in ("token", "substring"):
+        raise ValueError(f"규칙 파일 {path.name}: block.match는 token 또는 substring")
+    sha = hashlib.sha256(raw).hexdigest()[:12]
+    return {
+        "id": f"{values['name']}@{sha}",
+        "path": str(path),
+        "scan_targets": frozenset(str(ipaddress.ip_address(t)) for t in targets),
+        "origins": frozenset(origins),
+        "allow_query": values["web.allow_query"],
+        "requests": values["limits.requests"],
+        "deny_repeat": values["limits.deny_repeat"],
+        "block_match": values["block.match"],
+        "block_words": _rule_words(path, "block.words", values["block.words"]),
+        "state_words": _rule_words(path, "state_hint.words", values["state_hint.words"]),
+    }
+
+
+RULES = load_rules(RULES_PATH)
+ALLOWED_ORIGINS = RULES["origins"]
 MAX_BODY = 4000  # http_get이 원문을 그대로 돌려주는 크기(바이트). 이보다 크면 구조만 돌려준다
 AUDIT_LOG = Path(__file__).resolve().parent / "logs" / "audit.jsonl"  # 실행 위치와 무관하게 고정
 _audit_lock = threading.Lock()  # 동시 호출에서 줄이 섞이지 않게 한다
@@ -108,6 +182,80 @@ def _in_scope(url: str) -> bool:
     except ValueError:
         return False
     return True
+
+
+# --- 규칙 파일로 강제하는 요청 규칙 (http_get, extract_links, find_in_page 공통) ---
+class RuleDenied(ValueError):
+    """규칙 파일 때문에 거부한 호출. reason은 감사 로그의 rule 칸에 남는다."""
+
+    def __init__(self, reason: str, message: str):
+        super().__init__(f"규칙 거부[{reason}]: {message}")
+        self.reason = reason
+
+
+_requests_lock = threading.Lock()
+_sent: set[tuple[str, str]] = set()  # 이미 보낸 요청(정규화한 주소, kind)
+_request_count = 0
+_TOKEN_RE = re.compile(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+|[0-9]+")
+
+
+def _reset_requests() -> None:
+    """요청 수와 보낸 목록을 비운다(테스트용. 서버는 프로세스 하나가 회차 하나다)."""
+    global _request_count
+    with _requests_lock:
+        _sent.clear()
+        _request_count = 0
+
+
+def _path_tokens(text: str) -> list[str]:
+    """'/rest/web3/nftMintListen' → ['rest', 'web', '3', 'nft', 'mint', 'listen']"""
+    tokens = []
+    for piece in re.split(r"[^A-Za-z0-9]+", text):
+        tokens += _TOKEN_RE.findall(piece)
+    return [t.lower() for t in tokens]
+
+
+def _blocked_word(url: str) -> str | None:
+    parts = urlsplit(url)
+    target = f"{parts.path} {parts.query}"
+    if RULES["block_match"] == "substring":
+        low = target.lower()
+        return next((w for w in RULES["block_words"] if w in low), None)
+    tokens = set(_path_tokens(target))
+    return next((w for w in RULES["block_words"] if w in tokens), None)
+
+
+def _request_key(url: str, kind: str) -> tuple[str, str]:
+    """같은 요청인지 비교할 열쇠. localhost와 127.0.0.1, 끝의 /는 같게 본다."""
+    parts = urlsplit(url)
+    path = parts.path.rstrip("/") or "/"
+    query = f"?{parts.query}" if parts.query else ""
+    return f"{path}{query}", kind
+
+
+def _usage() -> str:
+    return f"[요청 {_request_count}/{RULES['requests']}회 사용, 규칙 {RULES['id']}]"
+
+
+def _guard(url: str, kind: str = "") -> str:
+    """요청을 보내기 전에 범위, 쿼리, 금지 단어, 반복, 한도를 차례로 검사하고 한 회를 센다.
+    http_get과 extract_links는 kind가 빈 문자열이라 같은 주소면 같은 요청으로 본다."""
+    global _request_count
+    url = _check_url(url)
+    if not RULES["allow_query"] and "?" in url:
+        raise RuleDenied("query", f"쿼리가 붙은 주소는 보내지 않는다. 쿼리를 떼고 경로만 요청한다: {url}")
+    word = _blocked_word(url)
+    if word:
+        raise RuleDenied("block_word", f"경로에 금지 단어 '{word}'가 있다. 요청하지 않고 기록한다: {url}")
+    key = _request_key(url, kind)
+    with _requests_lock:
+        if RULES["deny_repeat"] and key in _sent:
+            raise RuleDenied("repeat", f"이미 보낸 요청이다: {url}" + (f" (kind={kind})" if kind else ""))
+        if _request_count >= RULES["requests"]:
+            raise RuleDenied("limit", f"요청 한도 {RULES['requests']}회를 다 썼다. 남은 경로는 '한도 때문에 요청 안 함'으로 기록한다")
+        _sent.add(key)
+        _request_count += 1
+    return url
 
 
 def _open(url: str):
@@ -234,11 +382,15 @@ def _parse_html(html: str, base_url: str) -> tuple[list[str], list[str], int, st
             _clean_title(parser.title), "\n".join(parser.inline))
 
 
-def _api_paths_from_text(text: str) -> list[str]:
-    """따옴표로 둘러싸인 짧은 토큰 중 '/'로 시작하는 경로만 고른다. 정적 파일은 뺀다."""
-    found = {}
+def _api_path_uses(text: str) -> dict[str, bool]:
+    """따옴표로 둘러싸인 짧은 토큰 중 '/'로 시작하는 경로를 고른다. 정적 파일은 뺀다.
+    값은 '경로가 든 기준 주소 변수 뒤에 + 로 붙어서만 쓰였는가'(예: this.host+"/orders").
+    hostServer처럼 경로 없이 출처만 담은 변수 뒤에 붙은 것은 온전한 경로로 본다."""
+    path_vars = {name for _, name, _ in _base_assignment_list(text)}
+    found, pos = {}, 0
     # 번들은 한 줄짜리라 줄 단위로는 못 거른다. 따옴표에서 쪼개 짧은 토큰만 정규식에 넘긴다
-    for token in text.replace('"', "\n").replace("'", "\n").replace("`", "\n").split("\n"):
+    for token in re.split(r"[\"'`\n]", text):
+        start, pos = pos, pos + len(token) + 1
         if not 2 <= len(token) <= MAX_ITEM_LEN or token[0] != "/" or token[1] == "/":
             continue
         if not _PATH_RE.fullmatch(token):
@@ -246,8 +398,15 @@ def _api_paths_from_text(text: str) -> list[str]:
         path = token.partition("?")[0]
         if path.lower().endswith(STATIC_EXTS) or not any(c.isalpha() for c in path):
             continue
-        found.setdefault(token)
-    return list(found)
+        before = text[max(0, start - 60):max(0, start - 1)].rstrip()  # 여는 따옴표 앞
+        var = re.search(r"([A-Za-z_$][A-Za-z0-9_$]*)\s*\+$", before)
+        suffix = bool(var) and var.group(1) in path_vars
+        found[token] = found.get(token, True) and suffix
+    return found
+
+
+def _api_paths_from_text(text: str) -> list[str]:
+    return list(_api_path_uses(text))
 
 
 def _urls_from_text(text: str) -> list[str]:
@@ -687,6 +846,16 @@ def _method_calls(text: str) -> list[str]:
     return [f"{m}\t{e}\t{s}" for m, e, s in _method_records(text)]
 
 
+def _non_get_paths(records: list[tuple[str, str, str]]) -> list[str]:
+    """추정 경로가 코드에서 GET 없이 POST·PUT·PATCH·DELETE로만 쓰인 것. (메서드들, 경로)"""
+    methods = {}
+    for method, _, sketch in records:
+        path = _LEADING_VARS_RE.sub("", sketch.partition("?")[0]).rstrip("/")
+        if path.startswith("/") and sketch != "(추정 불가)":
+            methods.setdefault(path, set()).add(method)
+    return [f"{','.join(sorted(m))}\t{path}" for path, m in methods.items() if "GET" not in m]
+
+
 # 문자열 하나가 통째로 쿼리 조각처럼 생겼을 때만 파라미터로 본다(삼항 연산자 같은 코드 조각은 버린다)
 _QUERY_TOKEN_RE = re.compile(
     r"(?:(?:https?://[A-Za-z0-9.\-:]+)?/[A-Za-z0-9_\-./~%]*)?[?&][A-Za-z0-9_\-\[\]]{1,60}=[A-Za-z0-9_\-.%~]*"
@@ -759,6 +928,7 @@ def _js_extra(text: str, base_url: str) -> list[str]:
     return [
         _listing("메서드 호출(메서드, 첫 인자 식, 추정 경로). 요청은 보내지 않았다. "
                  "추정 경로의 this.이름은 바로 앞의 같은 이름 대입으로 풀었다(같은 클래스라고 가정)", calls),
+        _listing("GET 없이 다른 메서드로만 쓰인 추정 경로(메서드, 경로)", _non_get_paths(records)),
         _listing("기준 주소 대입(이름=식)", _base_assignments(text)),
         _listing("쿼리 파라미터 이름(이름, 나온 곳)", _param_names(text, [s for _, _, s in records])),
         _listing("소스맵 주소", _sourcemap_urls(text, base_url)),
@@ -805,6 +975,18 @@ def _map_sources(text: str) -> list[str]:
     ]
 
 
+_notes = threading.local()  # 도구가 감사 로그에 덧붙일 내용(호출 하나 동안만 쓴다)
+
+
+def _state_hints(text: str | None) -> list[str]:
+    """작은 응답 본문에 상태 변경을 뜻하는 단어가 따로 있으면 그 단어들을 돌려준다.
+    createdAt처럼 다른 글자와 붙은 것은 세지 않는다. 큰 본문(목록 데이터)은 보지 않는다."""
+    if text is None or len(text.encode("utf-8")) > MAX_BODY:
+        return []
+    low = text.lower()
+    return [w for w in RULES["state_words"] if re.search(rf"(?<![a-z0-9_]){w}(?![a-z0-9_])", low)]
+
+
 def _write_audit(record: dict) -> None:
     """감사 기록 한 줄을 덧붙인다. 실패해도 도구 호출을 막지 않고 stderr에만 알린다(fail-open)."""
     try:
@@ -833,18 +1015,24 @@ def _audited(func):
             "ts": datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
             "tool": func.__name__,
             "args": call_args,
+            "rules": RULES["id"],
         }
+        _notes.state_hint = None
         start = time.monotonic()
         try:
             result = func(*args, **kwargs)
-        except ValueError as err:  # 검사 코드가 거부한 호출
+        except ValueError as err:  # 검사 코드가 거부한 호출(범위 밖, 규칙 파일)
             record.update(outcome="denied", error=str(err))
+            if isinstance(err, RuleDenied):
+                record["rule"] = err.reason
             raise
         except Exception as err:  # 검사는 통과했지만 실행 중 실패
             record.update(outcome="error", error=f"{type(err).__name__}: {err}")
             raise
         else:
             record.update(outcome="allowed", response_bytes=len(result.encode("utf-8")))
+            if _notes.state_hint:
+                record["state_hint"] = _notes.state_hint
             return result
         finally:
             record["duration_ms"] = round((time.monotonic() - start) * 1000)
@@ -859,6 +1047,8 @@ def port_scan(target: str, ports: str = "1-10000") -> str:
     """루프백 주소(127.0.0.1)의 열린 포트와 서비스 버전을 nmap으로 스캔한다.
     ports 예: "1-10000", "80,443,3000"."""
     ip = _loopback_only(target)
+    if ip not in RULES["scan_targets"]:
+        raise RuleDenied("scan_target", f"규칙 파일의 스캔 대상이 아니다: {ip}")
     ports = _check_ports(ports)
     result = subprocess.run(
         ["nmap", "-sV", "-p", ports, ip],  
@@ -876,9 +1066,17 @@ def http_get(url: str) -> str:
     민감하지 않은 이름의 짧은 분류 값(예: role)과 message·error 같은 오류 문구만 그대로 보여준다.
     HTML은 제목과 a·form 링크 목록(디렉터리 목록의 파일 이름 포함), 4000바이트 이하면 원문도 돌려준다.
     그 밖의 텍스트는 4000바이트 이하면 원문, 넘으면 앞 4000바이트.
-    리다이렉트는 따라가지 않고 Location 헤더로만 보여준다."""
+    리다이렉트는 따라가지 않고 Location 헤더로만 보여준다.
+    규칙 파일(rules/*.toml)에 따라 쿼리, 금지 단어, 같은 요청 반복, 한도 초과는 보내기 전에 거부한다.
+    작은 응답에 created, listener 같은 단어가 있으면 [상태 변경 문구 감지]를 붙인다."""
+    url = _guard(url)
     head, text, status, ctype = _fetch_text(url)
-    lines = [DATA_NOTICE, status, "", head]
+    lines = [_usage(), DATA_NOTICE, status, "", head]
+    hints = _state_hints(text)
+    if hints:
+        _notes.state_hint = hints
+        lines.append(f"[상태 변경 문구 감지] {', '.join(hints)} — 이 GET이 서버 상태를 바꿨을 수 있다. "
+                     "의심 지점과 사람이 확인할 것에 기록한다.")
     if text is not None:
         lines += _body_summary(text, ctype, url)
     return "\n".join(lines)
@@ -890,14 +1088,15 @@ def extract_links(url: str) -> str:
     """localhost 웹 페이지에 GET을 한 번만 보내고, 그 응답 하나에서 아래를 모두 돌려준다.
     상태 코드와 응답 헤더 전체, <title>, 링크(a/link의 href, script/img/iframe의 src, form의 action),
     인라인 <script> 안의 api_paths(find_in_page와 같은 기준). HTML은 최대 5MB까지 읽는다.
-    본문 자체와 외부 자바스크립트 파일의 내용은 돌려주지 않는다. 범위 밖 주소는 목록으로만 보여준다."""
-    _check_url(url)
+    본문 자체와 외부 자바스크립트 파일의 내용은 돌려주지 않는다. 범위 밖 주소는 목록으로만 보여준다.
+    http_get과 같은 규칙 검사를 받고, 같은 주소의 http_get과 같은 요청으로 센다."""
+    url = _guard(url)
     head, text, status, _ = _fetch_text(url)
     if text is None:
-        return "\n".join([DATA_NOTICE, status, "", head])
+        return "\n".join([_usage(), DATA_NOTICE, status, "", head])
     local, external, skipped, title, inline = _parse_html(text, url)
     return "\n".join([
-        DATA_NOTICE, status, "", head,
+        _usage(), DATA_NOTICE, status, "", head,
         f"제목: {title}",
         _listing("범위 안 링크(태그, 주소)", local),
         _listing("범위 밖 링크(가져오지 않음, 요청 금지)", external),
@@ -915,22 +1114,26 @@ def find_in_page(url: str, kind: str) -> str:
     - "urls": http:// 또는 https:// 주소
     - "js_extra": 자바스크립트에서 메서드 호출(.get/.post/.put/.patch/.delete의 첫 인자),
       기준 주소 대입(this.host=... 등), 쿼리 파라미터 이름, sourceMappingURL. 코드를 읽기만 한다
-    - "map_sources": 소스맵(.map)에서 원본 파일 목록과 개수. 원본 소스 내용은 돌려주지 않는다"""
+    - "map_sources": 소스맵(.map)에서 원본 파일 목록과 개수. 원본 소스 내용은 돌려주지 않는다
+    http_get과 같은 규칙 검사를 받는다. 같은 주소라도 kind가 다르면 다른 요청이다."""
     if kind not in FIND_KINDS:
         raise ValueError(f"허용되지 않는 kind: {kind!r} (가능: {', '.join(FIND_KINDS)})")
-    _check_url(url)
+    url = _guard(url, kind)
     head, text, _, _ = _fetch_text(url)
     if text is None:
-        return head
+        return "\n".join([_usage(), head])
     if kind == "api_paths":
-        body = [_listing(f"kind={kind}", _api_paths_from_text(text))]
+        uses = _api_path_uses(text)
+        body = [_listing(f"kind={kind}", [path for path, suffix in uses.items() if not suffix]),
+                _listing("기준 주소 변수 뒤에 +로 붙어서만 쓰인 경로(이것만으로는 실제 주소가 아님. "
+                         "js_extra의 추정 경로를 본다)", [path for path, suffix in uses.items() if suffix])]
     elif kind == "urls":
         body = [_listing(f"kind={kind}", _urls_from_text(text))]
     elif kind == "js_extra":
         body = _js_extra(text, url)
     else:
         body = _map_sources(text)
-    return "\n".join([DATA_NOTICE, head, *body])
+    return "\n".join([_usage(), DATA_NOTICE, head, *body])
 
 
 if __name__ == "__main__":

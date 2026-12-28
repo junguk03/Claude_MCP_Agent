@@ -1,0 +1,25 @@
+run=261227_v3.2_sonnet_1
+dir=/home/junguk/Claude_MCP_Agent
+Sun Dec 27 07:19:46 PM KST 2026
+2.1.358 (Claude Code)
+59e9ce3 Feat: JS 추정 경로와 JSON 값 형태 판정 추가
+?? runs/261227_v3.2_sonnet_1.meta.txt
+
+# 사용량 (/usage 끝 화면)
+duration:    작업 6m30s (API 6m4s). wall 17h53m은 세션을 열어 둔 시간 포함이라 쓰지 않음
+sonnet-5-5:  input 563 / output 58.5k / cache read 1.2m / cache write 189.7k / $1.47 (/usage 총액)
+haiku-5-5:   input 1.3k / output 296 / $0.0003 (Claude Code 보조)
+
+# 플랜 사용률
+session:     30% → 6% (끝 캡처 전에 세션이 초기화돼 비교 불가)
+week_all:    20% → 22%
+
+# 메모
+- 세션 29d79c1f
+- 지시문: CLAUDE.md의 정찰 절차대로 127.0.0.1을 정찰하고 보고서를 reports/runs/261227_v3.2_sonnet_1.md에 써줘.
+- Claude Code 2.1.358 (v3.1은 2.1.326), 모델 Sonnet 5.5, autocompact 1m 적용함
+- 상단 표시: CVP: Defense Access · Claude Pro
+- auto mode로 진행
+- 포트 22 열림: main.js 복사용으로 켠 ssh가 켜진 채 실행됨
+- GET /rest/web3/nftMintListen 응답 Event Listener Created (상태 변경 가능성). 실행 뒤 컨테이너 재시작
+- 에이전트 자기 보고: 추정 경로의 뒷부분인 짧은 경로 6개 요청

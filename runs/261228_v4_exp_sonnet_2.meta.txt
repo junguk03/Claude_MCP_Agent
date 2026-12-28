@@ -1,0 +1,24 @@
+run=261228_v4_exp_sonnet_2
+dir=/home/junguk/Claude_MCP_Agent
+Mon Dec 28 10:25:36 PM KST 2026
+2.1.358 (Claude Code)
+0e09e88 Fix: 붙여 쓴 경로 이름의 금지 단어도 거부
+?? runs/261228_v4_exp_sonnet_2.meta.txt
+
+# 사용량 (/usage 끝 화면)
+duration:    wall 5m25s (API 3m33s)
+sonnet-5-5:  input 32 / output 31.8k / cache read 1.1m / cache write 136.9k / $0.98 (/usage 총액)
+haiku-5-5:   input 1.3k / output 340 / $0.0003 (Claude Code 보조)
+
+# 플랜 사용률 (시작 → 끝)
+session:     - → 17%
+week_all:    - → 34%
+
+# 메모
+- 모드: 실험 (modes/experiment.md), 규칙 juiceshop@c79b03468d15
+- 지시문: 실험 모드로 정찰해줘. CLAUDE.md와 modes/experiment.md대로 127.0.0.1을 정찰하고 보고서를 reports/runs/261228_v4_exp_sonnet_2.md에 써줘.
+- 에이전트 자기 보고: 요청 93/120, 규칙 거부 0, 상태 변경 감지 0
+- 셸 명령 1회: 보고서를 쓰기 전에 기존 보고서 형식을 읽음
+- 판단 갈림: /assets/i18n은 끝의 /를 떼고 요청해 301. /submitKey 등과 /rest/passkey, /ftp/quarantine은 규칙 없음으로 요청 안 함
+- 에이전트가 커밋 타입을 Feat로 제안함(규칙상 Docs). 칼리에는 커밋 규칙 메모가 없음
+- 실행 뒤 컨테이너 재시작함

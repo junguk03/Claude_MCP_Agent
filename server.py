@@ -197,6 +197,7 @@ _requests_lock = threading.Lock()
 _sent: set[tuple[str, str]] = set()  # 이미 보낸 요청(정규화한 주소, kind)
 _request_count = 0
 _TOKEN_RE = re.compile(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+|[0-9]+")
+BLOCK_MIN_REST = 2  # 붙여 쓴 조각에서 금지 단어를 뺀 나머지가 이 글자 수 이상이면 막는다
 
 
 def _reset_requests() -> None:
@@ -222,7 +223,13 @@ def _blocked_word(url: str) -> str | None:
         low = target.lower()
         return next((w for w in RULES["block_words"] if w in low), None)
     tokens = set(_path_tokens(target))
-    return next((w for w in RULES["block_words"] if w in tokens), None)
+    for word in RULES["block_words"]:
+        for token in tokens:
+            # 조각이 단어와 같거나, 소문자로 붙어 쓴 조각 안에 단어가 있고 나머지가 2글자 이상이면 막는다.
+            # dataerasure(data+erasure)는 막고, saved(save+d)처럼 끝만 붙은 활용형은 통과시킨다
+            if token == word or (word in token and len(token) - len(word) >= BLOCK_MIN_REST):
+                return word
+    return None
 
 
 def _request_key(url: str, kind: str) -> tuple[str, str]:

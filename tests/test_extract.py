@@ -365,6 +365,15 @@ def test_block_words_match_tokens_not_letters():
     assert blocked(f"{ORIGIN}/rest/saveLoginIp") == "save"
 
 
+def test_block_words_inside_lowercase_compounds():
+    blocked = server._blocked_word
+    assert blocked(f"{ORIGIN}/dataerasure") == "erasure"      # data + erasure
+    assert blocked(f"{ORIGIN}/resetpassword") == "reset"      # reset + password
+    assert blocked(f"{ORIGIN}/address/saved") is None         # save + d: 활용형은 통과
+    assert blocked(f"{ORIGIN}/api/Feedbacks") is None
+    assert blocked(f"{ORIGIN}/rest/products/search") is None
+
+
 def test_block_word_is_denied_before_request_and_logged(monkeypatch):
     no_network(monkeypatch)
     with pytest.raises(server.RuleDenied, match="금지 단어"):

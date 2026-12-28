@@ -26,7 +26,9 @@ deny_repeat = true
 
 [block]
 # 경로 이름에 이 단어가 들어가면 요청을 거부한다
-# token: 경로를 /, -, _, ., camelCase 경계에서 나눈 조각이 단어와 같을 때만 막는다(saved는 통과)
+# token: 경로를 /, -, _, ., camelCase 경계에서 나눈 조각이 단어와 같으면 막는다.
+#        소문자로 붙여 쓴 조각 안에 단어가 있고 나머지가 2글자 이상이어도 막는다
+#        (dataerasure는 막고, saved처럼 끝만 붙은 활용형은 통과)
 # substring: 글자 단위로 들어 있으면 막는다(saved도 막힘)
 match = "token"
 words = [

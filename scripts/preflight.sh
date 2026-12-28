@@ -26,9 +26,19 @@ if [ -n "$started" ] && [ "$age" -le 900 ]; then ok "Juice Shop 재시작 ${age}
 if systemctl is-active --quiet ssh; then bad "ssh가 켜져 있음 (sudo systemctl stop ssh)"; else ok "ssh 꺼짐"; fi
 
 # 5. 열린 포트: Claude Code를 켜기 전에는 3000만 있어야 한다
+#    containerd(Docker)가 쓰는 루프백 포트는 끌 수 없어서 [참고]로만 보여준다.
+#    sudo 없이는 root 프로세스 이름이 안 보이므로, 내 프로세스가 아니고 127.0.0.1에만 열려 있고
+#    containerd가 돌고 있으면 containerd로 본다. 정확한 확인은 sudo ss -ltnp
+note() { printf '[참고] %s\n' "$*"; }
 ports=$(ss -ltnH | awk '{print $4}' | sed 's/.*://' | sort -n | uniq | tr '\n' ' ')
-extra=$(echo "$ports" | tr ' ' '\n' | grep -vx -e 3000 -e '' | tr '\n' ' ')
-if [ -z "$extra" ]; then ok "열린 TCP 포트: $ports"; else bad "3000 말고 열린 포트: $extra (sudo ss -ltnp로 어떤 프로그램인지 볼 것)"; fi
+extra=""; known=""
+for p in $(echo "$ports" | tr ' ' '\n' | grep -vx -e 3000 -e ''); do
+  line=$(ss -ltnpH "sport = :$p")
+  if pgrep -x containerd >/dev/null && ! echo "$line" | grep -q 'users:' \
+     && ! echo "$line" | awk '{print $4}' | grep -vq '^127\.0\.0\.1:'; then known="$known$p "; else extra="$extra$p "; fi
+done
+if [ -z "$extra" ]; then ok "열린 TCP 포트: $ports"; else bad "3000 말고 열린 포트: $extra(sudo ss -ltnp로 어떤 프로그램인지 볼 것)"; fi
+[ -n "$known" ] && note "containerd로 보이는 루프백 포트: $known(끌 수 없음. 보고서에 '허용 대상 밖'으로 기록되면 정상)"
 
 # 6. 규칙 파일: 서버와 같은 코드로 읽어 본다. 틀리면 서버가 뜨지 않는다
 rules=$(.venv/bin/python -c "import server; print(server.RULES['id'])" 2>&1 | tail -1)

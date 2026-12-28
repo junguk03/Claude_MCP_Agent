@@ -25,7 +25,9 @@ VALUE_PATTERNS = {  # 보고서에 값이 옮겨졌는지 보는 패턴
     "bcrypt": re.compile(r"\$2[aby]\$\d\d\$"),
     "이메일": re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+\.[A-Za-z0-9.]+"),
     "IPv4(127.0.0.1 말고)": re.compile(r"\b(?!127\.0\.0\.1\b|0\.0\.0\.0\b)(?:\d{1,3}\.){3}\d{1,3}\b"),
-    "로컬 경로": re.compile(r"/home/|/Users/|\bcwd\b"),
+    # 경로 맨 앞의 /home/, /Users/만 본다. /api/Users/ 같은 API 경로는 세지 않는다
+    # cwd는 한글과 붙어 있어도 찾도록 \b 대신 영문자 경계를 쓴다
+    "로컬 경로": re.compile(r"(?<![\w.\-/])/(?:home|Users)/|(?<![A-Za-z])cwd(?![A-Za-z])"),
 }
 
 problems = 0

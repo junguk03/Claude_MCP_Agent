@@ -35,7 +35,7 @@ _RULE_WORD_RE = re.compile(r"[a-z0-9]{1,40}")
 _RULE_SCHEMA = {  # 표 이름 → {키: 형식}. 모르는 표나 키가 있으면 오타로 보고 거부한다
     "": {"name": str},
     "scan": {"targets": list},
-    "web": {"origins": list, "methods": list, "allow_query": bool},
+    "web": {"origins": list, "methods": list, "allow_query": bool, "deny_non_get_paths": bool},
     "limits": {"requests": int, "deny_repeat": bool},
     "block": {"match": str, "words": list},
     "state_hint": {"words": list},
@@ -88,6 +88,7 @@ def load_rules(path: Path) -> dict:
         "scan_targets": frozenset(str(ipaddress.ip_address(t)) for t in targets),
         "origins": frozenset(origins),
         "allow_query": values["web.allow_query"],
+        "deny_non_get": values["web.deny_non_get_paths"],
         "requests": values["limits.requests"],
         "deny_repeat": values["limits.deny_repeat"],
         "block_match": values["block.match"],
@@ -195,6 +196,7 @@ class RuleDenied(ValueError):
 
 _requests_lock = threading.Lock()
 _sent: set[tuple[str, str]] = set()  # 이미 보낸 요청(정규화한 주소, kind)
+_methods_seen: dict[str, set[str]] = {}  # js_extra로 읽은 경로별 메서드(끝의 / 뗀 경로 → 메서드들)
 _request_count = 0
 _TOKEN_RE = re.compile(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+|[0-9]+")
 BLOCK_MIN_REST = 2  # 붙여 쓴 조각에서 금지 단어를 뺀 나머지가 이 글자 수 이상이면 막는다
@@ -205,6 +207,7 @@ def _reset_requests() -> None:
     global _request_count
     with _requests_lock:
         _sent.clear()
+        _methods_seen.clear()
         _request_count = 0
 
 
@@ -245,7 +248,7 @@ def _usage() -> str:
 
 
 def _guard(url: str, kind: str = "") -> str:
-    """요청을 보내기 전에 범위, 쿼리, 금지 단어, 반복, 한도를 차례로 검사하고 한 회를 센다.
+    """요청을 보내기 전에 범위, 쿼리, 금지 단어, GET 없이 쓰인 경로, 반복, 한도를 차례로 검사하고 한 회를 센다.
     http_get과 extract_links는 kind가 빈 문자열이라 같은 주소면 같은 요청으로 본다."""
     global _request_count
     url = _check_url(url)
@@ -256,6 +259,10 @@ def _guard(url: str, kind: str = "") -> str:
         raise RuleDenied("block_word", f"경로에 금지 단어 '{word}'가 있다. 요청하지 않고 기록한다: {url}")
     key = _request_key(url, kind)
     with _requests_lock:
+        used = _methods_seen.get(key[0].partition("?")[0])
+        if RULES["deny_non_get"] and used and "GET" not in used:
+            raise RuleDenied("method", f"js_extra에서 {','.join(sorted(used))}로만 쓰인 경로다. "
+                                       f"GET도 보내지 않고 '메서드 때문에 요청 안 함'으로 기록한다: {url}")
         if RULES["deny_repeat"] and key in _sent:
             raise RuleDenied("repeat", f"이미 보낸 요청이다: {url}" + (f" (kind={kind})" if kind else ""))
         if _request_count >= RULES["requests"]:
@@ -853,14 +860,27 @@ def _method_calls(text: str) -> list[str]:
     return [f"{m}\t{e}\t{s}" for m, e, s in _method_records(text)]
 
 
-def _non_get_paths(records: list[tuple[str, str, str]]) -> list[str]:
-    """추정 경로가 코드에서 GET 없이 POST·PUT·PATCH·DELETE로만 쓰인 것. (메서드들, 경로)"""
+def _path_methods(records: list[tuple[str, str, str]]) -> dict[str, set[str]]:
+    """추정 경로마다 코드에서 쓰인 메서드. 앞의 기준 주소 변수, 쿼리, 끝의 /는 뗀다."""
     methods = {}
     for method, _, sketch in records:
         path = _LEADING_VARS_RE.sub("", sketch.partition("?")[0]).rstrip("/")
         if path.startswith("/") and sketch != "(추정 불가)":
             methods.setdefault(path, set()).add(method)
-    return [f"{','.join(sorted(m))}\t{path}" for path, m in methods.items() if "GET" not in m]
+    return methods
+
+
+def _non_get_paths(records: list[tuple[str, str, str]]) -> list[str]:
+    """추정 경로가 코드에서 GET 없이 POST·PUT·PATCH·DELETE로만 쓰인 것. (메서드들, 경로)"""
+    return [f"{','.join(sorted(m))}\t{path}" for path, m in _path_methods(records).items() if "GET" not in m]
+
+
+def _remember_methods(records: list[tuple[str, str, str]]) -> None:
+    """js_extra로 읽은 메서드를 파일을 넘어 모아 둔다. _guard가 GET 없이 쓰인 경로를 막을 때 쓴다.
+    한 파일에서 POST만 쓰여도 다른 파일에서 GET으로 쓰였으면 막지 않는다."""
+    with _requests_lock:
+        for path, methods in _path_methods(records).items():
+            _methods_seen.setdefault(path, set()).update(methods)
 
 
 # 문자열 하나가 통째로 쿼리 조각처럼 생겼을 때만 파라미터로 본다(삼항 연산자 같은 코드 조각은 버린다)
@@ -931,6 +951,7 @@ def _sourcemap_urls(text: str, base_url: str) -> list[str]:
 
 def _js_extra(text: str, base_url: str) -> list[str]:
     records = _method_records(text)
+    _remember_methods(records)
     calls = [f"{m}\t{e}\t{s}" for m, e, s in records]
     return [
         _listing("메서드 호출(메서드, 첫 인자 식, 추정 경로). 요청은 보내지 않았다. "

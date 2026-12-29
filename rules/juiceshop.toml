@@ -16,6 +16,9 @@ origins = ["http://127.0.0.1:3000", "http://localhost:3000"]
 methods = ["GET"]
 # false면 ?가 붙은 주소를 거부한다. 쿼리 이름은 js_extra 결과로 기록만 한다
 allow_query = false
+# true면 js_extra에서 GET 없이 POST·PUT·PATCH·DELETE로만 쓰인 경로에 GET도 보내지 못한다.
+# 서버는 그 회차에 js_extra로 읽은 파일만 안다. 여러 파일 중 한 곳이라도 GET으로 쓰였으면 막지 않는다
+deny_non_get_paths = true
 
 [limits]
 # http_get + extract_links + find_in_page를 합친 요청 수. port_scan은 세지 않는다

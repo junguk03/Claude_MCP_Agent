@@ -464,3 +464,47 @@ def test_rules_file_id_changes_with_content(tmp_path):
     assert server.load_rules(path)["id"] == server.RULES["id"]
     path.write_text(RULES_TEXT.replace("requests = 120", "requests = 100"), encoding="utf-8")
     assert server.load_rules(path)["id"] != server.RULES["id"]
+
+
+METHOD_JS = (
+    'class U{http=a;hostServer=b.hostServer;host=this.hostServer+"/api/Users";'
+    'save(e){return this.http.post(this.host+"/",e)}get(e){return this.http.get(`${this.host}/${e}`)}}'
+    'class F{http=a;hostServer=b.hostServer;host=this.hostServer+"/api/Feedbacks";'
+    'find(){return this.http.get(this.host+"/")}del(e){return this.http.delete(`${this.host}/${e}`)}}'
+)
+
+
+def test_get_is_denied_for_paths_only_used_with_other_methods(monkeypatch):
+    def fake(url):
+        if url.endswith(".js"):
+            return FakeResponse(METHOD_JS.encode(), "application/javascript")
+        return FakeResponse(b"{}", "application/json")
+    monkeypatch.setattr(server, "_open", fake)
+    server.http_get(f"{ORIGIN}/api/Users")  # js_extra 전에는 서버가 모르니 막지 않는다
+    server._reset_requests()
+    out = server.find_in_page(f"{ORIGIN}/main.js", "js_extra")
+    assert "POST\t/api/Users" in out
+    for path in ("/api/Users", "/api/Users/"):  # /api/Users/{e}의 GET과 합치지 않는다
+        with pytest.raises(server.RuleDenied, match="메서드 때문에"):
+            server.http_get(f"{ORIGIN}{path}")
+    assert audit_lines()[-1]["rule"] == "method"
+    server.http_get(f"{ORIGIN}/api/Feedbacks")  # GET으로도 쓰였으니 통과
+
+
+def test_get_in_another_file_unblocks_path(monkeypatch):
+    files = {"/a.js": 'class A{host=this.hostServer+"/api/X";s(e){return this.http.post(this.host,e)}}',
+             "/b.js": 'class B{host=this.hostServer+"/api/X";g(){return this.http.get(this.host)}}'}
+    monkeypatch.setattr(server, "_open", lambda url: FakeResponse(
+        files.get(url.removeprefix(ORIGIN), "{}").encode(), "application/javascript"))
+    server.find_in_page(f"{ORIGIN}/a.js", "js_extra")
+    with pytest.raises(server.RuleDenied, match="메서드 때문에"):
+        server.http_get(f"{ORIGIN}/api/X")
+    server.find_in_page(f"{ORIGIN}/b.js", "js_extra")
+    server.http_get(f"{ORIGIN}/api/X")
+
+
+def test_non_get_rule_can_be_turned_off(monkeypatch):
+    monkeypatch.setitem(server.RULES, "deny_non_get", False)
+    monkeypatch.setattr(server, "_open", lambda url: FakeResponse(METHOD_JS.encode(), "application/javascript"))
+    server.find_in_page(f"{ORIGIN}/main.js", "js_extra")
+    server.http_get(f"{ORIGIN}/api/Users")

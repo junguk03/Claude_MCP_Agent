@@ -1071,9 +1071,9 @@ def _audited(func):
 
 @mcp.tool()
 @_audited
-def port_scan(target: str, ports: str = "1-10000") -> str:
+def port_scan(target: str, ports: str = "1-65535") -> str:
     """루프백 주소(127.0.0.1)의 열린 포트와 서비스 버전을 nmap으로 스캔한다.
-    ports 예: "1-10000", "80,443,3000"."""
+    ports 예: "1-65535"(기본, 전체), "80,443,3000"."""
     ip = _loopback_only(target)
     if ip not in RULES["scan_targets"]:
         raise RuleDenied("scan_target", f"규칙 파일의 스캔 대상이 아니다: {ip}")

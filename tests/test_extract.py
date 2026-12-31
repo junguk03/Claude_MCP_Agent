@@ -437,6 +437,12 @@ def test_port_scan_target_must_be_in_rules():
         server.port_scan("192.168.64.5", "3000")
 
 
+def test_port_scan_default_covers_all_ports():
+    # 3회차: 인자 이름을 틀리게 주자 기본값으로 돌았다. 기본값을 절차의 1-65535와 맞춘다.
+    import inspect
+    assert inspect.signature(server.port_scan).parameters["ports"].default == "1-65535"
+
+
 RULES_TEXT = server.RULES_PATH.read_text(encoding="utf-8")
 
 
